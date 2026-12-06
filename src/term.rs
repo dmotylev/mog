@@ -1,0 +1,283 @@
+//! The controlling terminal: raw mode, size, and decoding its input.
+
+use std::os::fd::OwnedFd;
+
+use rustix::fs::{Mode, OFlags, open};
+use rustix::io::Errno;
+use rustix::termios::{
+    OptionalActions, SpecialCodeIndex, Termios, Winsize, tcgetattr, tcgetwinsize, tcsetattr,
+};
+
+use crate::raster::Rgb;
+
+/// `/dev/tty` in raw mode, restored when dropped.
+pub struct Tty {
+    fd: OwnedFd,
+    old: Termios,
+}
+
+impl Tty {
+    pub fn open() -> Result<Tty, String> {
+        let fd = open(
+            "/dev/tty",
+            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("no terminal: {e}"))?;
+        let old = tcgetattr(&fd).map_err(|e| e.to_string())?;
+        let mut raw = old.clone();
+        raw.make_raw();
+        // Reads return empty after 100 ms, which also tells a bare Escape
+        // from the start of a sequence.
+        raw.special_codes[SpecialCodeIndex::VMIN] = 0;
+        raw.special_codes[SpecialCodeIndex::VTIME] = 1;
+        tcsetattr(&fd, OptionalActions::Now, &raw).map_err(|e| e.to_string())?;
+        Ok(Tty { fd, old })
+    }
+
+    pub fn read(&self, b: &mut [u8]) -> Result<usize, Errno> {
+        loop {
+            match rustix::io::read(&self.fd, &mut *b) {
+                Err(Errno::INTR) => continue,
+                r => return r,
+            }
+        }
+    }
+
+    pub fn write(&self, mut b: &[u8]) -> Result<(), Errno> {
+        while !b.is_empty() {
+            match rustix::io::write(&self.fd, b) {
+                Ok(n) => b = &b[n..],
+                Err(Errno::INTR | Errno::AGAIN) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn size(&self) -> Option<Winsize> {
+        tcgetwinsize(&self.fd).ok()
+    }
+}
+
+impl Drop for Tty {
+    fn drop(&mut self) {
+        let _ = tcsetattr(&self.fd, OptionalActions::Now, &self.old);
+    }
+}
+
+/// A key name ("up", "ctrl-d", or the typed character) or a terminal reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Key(String),
+    /// The body of a CSI, OSC or APC reply, with its introducer.
+    Reply(String),
+}
+
+fn key(k: &str) -> Option<Event> {
+    Some(Event::Key(k.into()))
+}
+
+fn csi_key(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "[A" | "OA" => "up",
+        "[B" | "OB" => "down",
+        "[H" | "OH" | "[1~" | "[7~" => "home",
+        "[F" | "OF" | "[4~" | "[8~" => "end",
+        "[5~" => "pgup",
+        "[6~" => "pgdn",
+        _ => return None,
+    })
+}
+
+/// Splits terminal input into events, keeping incomplete sequences.
+#[derive(Default)]
+pub struct Decoder {
+    buf: Vec<u8>,
+}
+
+impl Decoder {
+    /// Consumes input. Empty input means a read timed out, so a pending
+    /// partial sequence is taken to be an Escape press.
+    pub fn feed(&mut self, input: &[u8]) -> Vec<Event> {
+        self.buf.extend_from_slice(input);
+        let mut out = Vec::new();
+        while !self.buf.is_empty() {
+            let (mut ev, mut n) = decode(&self.buf);
+            if n == 0 {
+                let string =
+                    self.buf.len() > 1 && b"]_PX^".contains(&self.buf[1]) && self.buf.len() < 4096;
+                if !input.is_empty() || string {
+                    break;
+                }
+                n = self.buf.len();
+                ev = if n == 1 { key("esc") } else { None };
+            }
+            self.buf.drain(..n);
+            out.extend(ev);
+        }
+        out
+    }
+}
+
+/// The first event and its length, or length 0 if `b` is incomplete.
+fn decode(b: &[u8]) -> (Option<Event>, usize) {
+    if b[0] != 0x1b {
+        return match b[0] {
+            b'\r' | b'\n' => (key("enter"), 1),
+            0x7f | 8 => (key("backspace"), 1),
+            c @ 1..=26 => (key(&format!("ctrl-{}", (b'a' + c - 1) as char)), 1),
+            0..0x20 => (None, 1),
+            _ => {
+                let n = utf8_len(b[0]);
+                if b.len() < n {
+                    return (None, 0);
+                }
+                match std::str::from_utf8(&b[..n]) {
+                    Ok(s) => (key(s), n),
+                    Err(_) => (None, 1),
+                }
+            }
+        };
+    }
+    if b.len() < 2 {
+        return (None, 0);
+    }
+    match b[1] {
+        0x1b => (key("esc"), 1),
+        b'[' => {
+            for i in 2..b.len() {
+                if (0x40..=0x7e).contains(&b[i]) {
+                    let s = String::from_utf8_lossy(&b[1..=i]).into_owned();
+                    return match csi_key(&s) {
+                        Some(k) => (key(k), i + 1),
+                        None => (Some(Event::Reply(s)), i + 1),
+                    };
+                }
+            }
+            (None, 0)
+        }
+        b'O' => {
+            if b.len() < 3 {
+                return (None, 0);
+            }
+            (csi_key(&String::from_utf8_lossy(&b[1..3])).and_then(key), 3)
+        }
+        b']' | b'_' | b'P' | b'X' | b'^' => {
+            for i in 2..b.len() {
+                let end = match b[i] {
+                    7 => 1,
+                    0x1b if b.get(i + 1) == Some(&b'\\') => 2,
+                    _ => continue,
+                };
+                return (
+                    Some(Event::Reply(String::from_utf8_lossy(&b[1..i]).into_owned())),
+                    i + end,
+                );
+            }
+            (None, 0)
+        }
+        _ => (None, 2), // Alt+key
+    }
+}
+
+fn utf8_len(b: u8) -> usize {
+    match b {
+        0xf0.. => 4,
+        0xe0.. => 3,
+        0xc0.. => 2,
+        _ => 1,
+    }
+}
+
+/// Parses an OSC 10 or 11 colour reply into (10 or 11, colour).
+pub fn parse_color(r: &str) -> Option<(u8, Rgb)> {
+    let (which, rest) = r.strip_prefix(']')?.split_once(';')?;
+    let which = match which {
+        "10" => 10,
+        "11" => 11,
+        _ => return None,
+    };
+    let body = rest
+        .strip_prefix("rgb:")
+        .or_else(|| rest.strip_prefix("rgba:"))?;
+    let mut parts = body.split('/');
+    let mut c = [0u8; 3];
+    for v in &mut c {
+        let h = parts.next()?;
+        if h.is_empty() || h.len() > 4 {
+            return None;
+        }
+        let n = u32::from_str_radix(h, 16).ok()?;
+        *v = (n * 255 / ((1 << (4 * h.len())) - 1)) as u8;
+    }
+    Some((which, c))
+}
+
+/// Parses a CSI 16 t reply into cell (width, height) in pixels.
+pub fn parse_cell_size(r: &str) -> Option<(usize, usize)> {
+    let (h, w) = r.strip_prefix("[6;")?.strip_suffix('t')?.split_once(';')?;
+    Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+/// Whether `r` answers the primary device attributes query.
+pub fn is_da1(r: &str) -> bool {
+    r.strip_prefix("[?")
+        .and_then(|s| s.strip_suffix('c'))
+        .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit() || c == ';'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoder() {
+        let mut d = Decoder::default();
+        let mut got = Vec::new();
+        for s in [
+            "j\x1b[",
+            "A\x1b]11;rgb:1616/1111/2121\x1b",
+            "\\é\x1b[?62c\x04",
+            "\x1b",
+            "",
+        ] {
+            got.extend(d.feed(s.as_bytes()));
+        }
+        let k = |s: &str| Event::Key(s.into());
+        let r = |s: &str| Event::Reply(s.into());
+        assert_eq!(
+            got,
+            [
+                k("j"),
+                k("up"),
+                r("]11;rgb:1616/1111/2121"),
+                k("é"),
+                r("[?62c"),
+                k("ctrl-d"),
+                k("esc")
+            ]
+        );
+        assert_eq!(
+            parse_color("]11;rgb:1616/1111/2121"),
+            Some((11, [0x16, 0x11, 0x21]))
+        );
+        assert_eq!(parse_color("]10;rgba:f/ff/fff/ffff"), Some((10, [255; 3])));
+        assert_eq!(parse_color("]12;rgb:0/0/0"), None);
+        assert_eq!(parse_cell_size("[6;45;20t"), Some((20, 45)));
+        assert!(is_da1("[?62;22c") && !is_da1("[?62;x"));
+    }
+
+    #[test]
+    fn split_utf8_and_escape() {
+        let mut d = Decoder::default();
+        let e = "é".as_bytes();
+        assert!(d.feed(&e[..1]).is_empty());
+        assert_eq!(d.feed(&e[1..]), [Event::Key("é".into())]);
+        assert!(
+            d.feed(b"\x1b").is_empty(),
+            "waits for the rest of a sequence"
+        );
+        assert_eq!(d.feed(b""), [Event::Key("esc".into())]);
+    }
+}

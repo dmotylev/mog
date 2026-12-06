@@ -1,0 +1,704 @@
+//! Markdown to a grid of styled cells, with hooks for parts drawn as images.
+
+use std::rc::Rc;
+
+use comrak::nodes::{AstNode, ListType, NodeValue, TableAlignment};
+use comrak::{Arena, Options, parse_document};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::raster::Img;
+
+/// Text attributes; equal styles are merged into one SGR run.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Style {
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub under: bool,
+    pub code: bool,
+    pub dim: bool,
+    pub accent: bool,
+    pub link: Option<Rc<str>>,
+}
+
+impl Style {
+    fn with(&self, f: impl FnOnce(&mut Style)) -> Style {
+        let mut s = self.clone();
+        f(&mut s);
+        s
+    }
+}
+
+/// One grapheme cluster.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cell {
+    pub s: String,
+    pub w: usize,
+    pub st: Style,
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct Line {
+    pub cells: Vec<Cell>,
+    /// Index of the top-level block, used to keep the view anchored.
+    pub src: usize,
+    /// Extend the code background to `fill_w` columns.
+    pub fill: bool,
+    pub fill_w: usize,
+}
+
+impl Line {
+    pub fn plain(&self) -> String {
+        self.cells.iter().map(|c| c.s.as_str()).collect()
+    }
+}
+
+/// An image covering `rows` x `cols` cells at (`line`, `col`) of the document.
+#[derive(Clone)]
+pub struct Placed {
+    pub line: usize,
+    pub col: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub img: Rc<Img>,
+}
+
+/// A laid-out piece of the document.
+#[derive(Clone, Default)]
+pub struct Frag {
+    pub lines: Vec<Line>,
+    pub images: Vec<Placed>,
+}
+
+impl Frag {
+    /// A block of `rows` empty lines covered by one image.
+    pub fn image(rows: usize, cols: usize, img: Rc<Img>) -> Frag {
+        Frag {
+            lines: vec![Line::default(); rows],
+            images: vec![Placed {
+                line: 0,
+                col: 0,
+                rows,
+                cols,
+                img,
+            }],
+        }
+    }
+
+    pub fn append(&mut self, g: Frag) {
+        let base = self.lines.len();
+        self.images.extend(g.images.into_iter().map(|mut p| {
+            p.line += base;
+            p
+        }));
+        self.lines.extend(g.lines);
+    }
+
+    pub fn blank(&mut self) {
+        self.lines.push(Line::default());
+    }
+
+    fn prefix(mut self, first: &[Cell], rest: &[Cell]) -> Frag {
+        for (i, ln) in self.lines.iter_mut().enumerate() {
+            let p = if i == 0 { first } else { rest };
+            ln.cells.splice(0..0, p.iter().cloned());
+            if ln.fill {
+                ln.fill_w += width(p);
+            }
+        }
+        for im in &mut self.images {
+            im.col += width(rest);
+        }
+        self
+    }
+}
+
+pub fn width(cs: &[Cell]) -> usize {
+    cs.iter().map(|c| c.w).sum()
+}
+
+/// Drops control characters so documents cannot inject escape sequences.
+pub fn clean(s: &str) -> String {
+    s.replace('\t', "    ")
+        .chars()
+        .filter(|&c| !(c < '\u{20}' || ('\u{7f}'..'\u{a0}').contains(&c)))
+        .collect()
+}
+
+pub fn cells(s: &str, st: &Style) -> Vec<Cell> {
+    clean(s)
+        .graphemes(true)
+        .map(|g| Cell {
+            s: g.to_string(),
+            w: g.width().min(2),
+            st: st.clone(),
+        })
+        .collect()
+}
+
+fn hard_break() -> Cell {
+    Cell {
+        s: "\n".into(),
+        w: 0,
+        st: Style::default(),
+    }
+}
+
+/// Breaks cells greedily at spaces, splitting words that are too long.
+pub fn wrap(cs: &[Cell], w: usize) -> Vec<Vec<Cell>> {
+    let w = w.max(1);
+    let mut out = Vec::new();
+    let mut line: Vec<Cell> = Vec::new();
+    let mut word: Vec<Cell> = Vec::new();
+    let flush = |line: &mut Vec<Cell>, word: &mut Vec<Cell>, out: &mut Vec<Vec<Cell>>| {
+        if word.is_empty() {
+            return;
+        }
+        if width(line) + width(word) > w && !line.is_empty() {
+            out.push(trim_right(std::mem::take(line)));
+        }
+        for c in word.drain(..) {
+            if width(line) + c.w > w && !line.is_empty() {
+                out.push(std::mem::take(line));
+            }
+            line.push(c);
+        }
+    };
+    for c in cs {
+        match c.s.as_str() {
+            "\n" => {
+                flush(&mut line, &mut word, &mut out);
+                out.push(trim_right(std::mem::take(&mut line)));
+            }
+            " " => {
+                flush(&mut line, &mut word, &mut out);
+                if !line.is_empty() && width(&line) < w {
+                    line.push(c.clone());
+                }
+            }
+            _ => word.push(c.clone()),
+        }
+    }
+    flush(&mut line, &mut word, &mut out);
+    if !line.is_empty() || out.is_empty() {
+        out.push(trim_right(line));
+    }
+    out
+}
+
+fn trim_right(mut cs: Vec<Cell>) -> Vec<Cell> {
+    while cs.last().is_some_and(|c| c.s == " ") {
+        cs.pop();
+    }
+    cs
+}
+
+/// Draws parts of the document as images. Each method may decline, in which
+/// case text is used.
+pub trait Hooks {
+    /// A level 1 or 2 heading.
+    fn heading(&mut self, text: &str, level: u8, w: usize) -> Option<Frag>;
+    /// A Mermaid block; `Err` holds a note shown above the source.
+    fn diagram(&mut self, src: &str, w: usize) -> Result<Frag, String>;
+    /// An image alone in its paragraph; `Err` holds a note, possibly empty,
+    /// shown above the alt text.
+    fn picture(&mut self, dest: &str, w: usize) -> Result<Frag, String>;
+}
+
+pub struct Layouter<'a> {
+    pub src: &'a str,
+    pub hooks: Option<&'a mut dyn Hooks>,
+}
+
+type Node<'a> = &'a AstNode<'a>;
+
+fn options() -> Options<'static> {
+    let mut o = Options::default();
+    o.extension.strikethrough = true;
+    o.extension.table = true;
+    o.extension.autolink = true;
+    o.extension.tasklist = true;
+    o
+}
+
+impl Layouter<'_> {
+    pub fn layout(&mut self, w: usize) -> Frag {
+        let arena = Arena::new();
+        let doc = parse_document(&arena, self.src, &options());
+        let mut f = Frag::default();
+        for (i, n) in doc.children().enumerate() {
+            if i > 0 {
+                f.lines.push(Line {
+                    src: i - 1,
+                    ..Line::default()
+                });
+            }
+            let mut b = self.block(n, w);
+            for ln in &mut b.lines {
+                ln.src = i;
+            }
+            f.append(b);
+        }
+        f
+    }
+
+    fn children<'n>(&mut self, n: Node<'n>, w: usize, tight: bool) -> Frag {
+        let mut f = Frag::default();
+        for (i, c) in n.children().enumerate() {
+            if i > 0 && !tight {
+                f.blank();
+            }
+            f.append(self.block(c, w));
+        }
+        f
+    }
+
+    fn block<'n>(&mut self, n: Node<'n>, w: usize) -> Frag {
+        let w = w.max(1);
+        let value = n.data.borrow().value.clone();
+        match value {
+            NodeValue::Heading(h) => {
+                let st = Style {
+                    bold: true,
+                    accent: true,
+                    under: h.level <= 2,
+                    italic: h.level >= 5,
+                    ..Style::default()
+                };
+                let text = self.inline(n, &st);
+                if h.level <= 2 {
+                    let plain = Line {
+                        cells: text.clone(),
+                        ..Line::default()
+                    }
+                    .plain();
+                    if let Some(f) = self
+                        .hooks
+                        .as_mut()
+                        .and_then(|k| k.heading(&plain, h.level, w))
+                    {
+                        return f;
+                    }
+                }
+                text_frag(&text, w)
+            }
+            NodeValue::BlockQuote | NodeValue::MultilineBlockQuote(_) => {
+                let bar = cells(
+                    "│ ",
+                    &Style {
+                        dim: true,
+                        ..Style::default()
+                    },
+                );
+                self.children(n, w.saturating_sub(2), false)
+                    .prefix(&bar, &bar)
+            }
+            NodeValue::List(list) => self.list(n, list.list_type, list.start, list.tight, w),
+            NodeValue::ThematicBreak(_) => text_frag(
+                &cells(
+                    &"─".repeat(w),
+                    &Style {
+                        dim: true,
+                        ..Style::default()
+                    },
+                ),
+                w,
+            ),
+            NodeValue::CodeBlock(cb) => {
+                let lang = cb.info.split_whitespace().next().unwrap_or("");
+                if cb.fenced
+                    && lang.eq_ignore_ascii_case("mermaid")
+                    && let Some(hooks) = self.hooks.as_mut()
+                {
+                    match hooks.diagram(&cb.literal, w) {
+                        Ok(f) => return f,
+                        Err(note) => {
+                            let mut f = text_frag(&cells(&note, &note_style()), w);
+                            f.append(code_frag(&cb.literal, w));
+                            return f;
+                        }
+                    }
+                }
+                code_frag(&cb.literal, w)
+            }
+            NodeValue::HtmlBlock(h) => {
+                let mut f = Frag::default();
+                for s in h.literal.trim_end_matches('\n').split('\n') {
+                    f.append(text_frag(
+                        &cells(
+                            s,
+                            &Style {
+                                dim: true,
+                                ..Style::default()
+                            },
+                        ),
+                        w,
+                    ));
+                }
+                f
+            }
+            NodeValue::Table(t) => self.table(n, &t.alignments, w),
+            NodeValue::Paragraph => {
+                if let Some(dest) = standalone(n)
+                    && let Some(hooks) = self.hooks.as_mut()
+                {
+                    let note = match hooks.picture(&dest, w) {
+                        Ok(f) => return f,
+                        Err(note) => note,
+                    };
+                    let mut f = Frag::default();
+                    if !note.is_empty() {
+                        f = text_frag(&cells(&note, &note_style()), w);
+                    }
+                    f.append(text_frag(&self.inline(n, &Style::default()), w));
+                    return f;
+                }
+                text_frag(&self.inline(n, &Style::default()), w)
+            }
+            v if !v.contains_inlines()
+                && n.first_child()
+                    .is_some_and(|c| c.data.borrow().value.block()) =>
+            {
+                self.children(n, w, false)
+            }
+            _ => text_frag(&self.inline(n, &Style::default()), w),
+        }
+    }
+
+    fn list<'n>(
+        &mut self,
+        n: Node<'n>,
+        kind: ListType,
+        start: usize,
+        tight: bool,
+        w: usize,
+    ) -> Frag {
+        let mut f = Frag::default();
+        for (i, c) in n.children().enumerate() {
+            let mark = match &c.data.borrow().value {
+                NodeValue::TaskItem(t) if t.symbol.is_some() => "☑ ".to_string(),
+                NodeValue::TaskItem(_) => "☐ ".to_string(),
+                _ if kind == ListType::Ordered => format!("{}. ", start + i),
+                _ => "• ".to_string(),
+            };
+            let m = cells(
+                &mark,
+                &Style {
+                    accent: true,
+                    ..Style::default()
+                },
+            );
+            let pad = cells(&" ".repeat(width(&m)), &Style::default());
+            if i > 0 && !tight {
+                f.blank();
+            }
+            let mut item = self.children(c, w.saturating_sub(width(&m)), tight);
+            if item.lines.is_empty() {
+                item.blank();
+            }
+            f.append(item.prefix(&m, &pad));
+        }
+        f
+    }
+
+    fn inline<'n>(&mut self, n: Node<'n>, st: &Style) -> Vec<Cell> {
+        let mut out = Vec::new();
+        for c in n.children() {
+            let value = c.data.borrow().value.clone();
+            match value {
+                NodeValue::Text(t) => out.extend(cells(&t, st)),
+                NodeValue::SoftBreak => out.extend(cells(" ", st)),
+                NodeValue::LineBreak => out.push(hard_break()),
+                NodeValue::Code(code) => {
+                    out.extend(cells(&code.literal, &st.with(|s| s.code = true)))
+                }
+                NodeValue::Emph(_) => out.extend(self.inline(c, &st.with(|s| s.italic = true))),
+                NodeValue::Strong(_) => out.extend(self.inline(c, &st.with(|s| s.bold = true))),
+                NodeValue::Strikethrough(_) => {
+                    out.extend(self.inline(c, &st.with(|s| s.strike = true)))
+                }
+                NodeValue::Link(l) => {
+                    let s = st.with(|s| {
+                        s.under = true;
+                        s.link = safe_url(&l.url).map(Rc::from);
+                    });
+                    out.extend(self.inline(c, &s));
+                }
+                NodeValue::Image(_) => {
+                    let s = st.with(|s| s.dim = true);
+                    out.extend(cells("[image: ", &s));
+                    out.extend(self.inline(c, &s));
+                    out.extend(cells("]", &s));
+                }
+                NodeValue::HtmlInline(h) | NodeValue::Raw(h) => {
+                    out.extend(cells(&h, &st.with(|s| s.dim = true)))
+                }
+                _ => out.extend(self.inline(c, st)),
+            }
+        }
+        out
+    }
+
+    fn table<'n>(&mut self, n: Node<'n>, align: &[TableAlignment], w: usize) -> Frag {
+        let mut rows: Vec<Vec<Vec<Cell>>> = Vec::new();
+        for r in n.children() {
+            let head = matches!(r.data.borrow().value, NodeValue::TableRow(ref t) if t.header);
+            let st = Style {
+                bold: head,
+                ..Style::default()
+            };
+            rows.push(r.children().map(|c| self.inline(c, &st)).collect());
+        }
+        let n = align.len();
+        let mut ws = vec![1usize; n];
+        for row in &rows {
+            for (i, c) in row.iter().enumerate().take(n) {
+                ws[i] = ws[i].max(width(c));
+            }
+        }
+        let mut total = 3 * n + 1 + ws.iter().sum::<usize>();
+        while total > w {
+            // Shrink the widest column.
+            let k = (0..n).fold(0, |k, i| if ws[i] > ws[k] { i } else { k });
+            if ws[k] <= 3 {
+                break; // cannot fit; the pager clips it
+            }
+            ws[k] -= 1;
+            total -= 1;
+        }
+        let dim = Style {
+            dim: true,
+            ..Style::default()
+        };
+        let rule = |a: &str, b: &str, c: &str| {
+            let parts: Vec<String> = ws.iter().map(|x| "─".repeat(x + 2)).collect();
+            Line {
+                cells: cells(&format!("{a}{}{c}", parts.join(b)), &dim),
+                ..Line::default()
+            }
+        };
+        let mut f = Frag::default();
+        f.lines.push(rule("┌", "┬", "┐"));
+        for (ri, row) in rows.iter().enumerate() {
+            let cols: Vec<Vec<Vec<Cell>>> = (0..n)
+                .map(|i| row.get(i).map(|c| wrap(c, ws[i])).unwrap_or_default())
+                .collect();
+            let h = cols.iter().map(Vec::len).max().unwrap_or(0).max(1);
+            for y in 0..h {
+                let mut ln = cells("│", &dim);
+                for (i, col) in cols.iter().enumerate() {
+                    let c = col.get(y).map(Vec::as_slice).unwrap_or_default();
+                    let gap = ws[i].saturating_sub(width(c));
+                    let left = match align[i] {
+                        TableAlignment::Right => gap,
+                        TableAlignment::Center => gap / 2,
+                        _ => 0,
+                    };
+                    ln.extend(cells(&" ".repeat(left + 1), &Style::default()));
+                    ln.extend_from_slice(c);
+                    ln.extend(cells(&" ".repeat(gap - left + 1), &Style::default()));
+                    ln.extend(cells("│", &dim));
+                }
+                f.lines.push(Line {
+                    cells: ln,
+                    ..Line::default()
+                });
+            }
+            if ri == 0 {
+                f.lines.push(rule("├", "┼", "┤"));
+            }
+        }
+        f.lines.push(rule("└", "┴", "┘"));
+        f
+    }
+}
+
+fn note_style() -> Style {
+    Style {
+        dim: true,
+        italic: true,
+        ..Style::default()
+    }
+}
+
+fn text_frag(cs: &[Cell], w: usize) -> Frag {
+    Frag {
+        lines: wrap(cs, w)
+            .into_iter()
+            .map(|cells| Line {
+                cells,
+                ..Line::default()
+            })
+            .collect(),
+        images: Vec::new(),
+    }
+}
+
+fn code_frag(code: &str, w: usize) -> Frag {
+    let st = Style {
+        code: true,
+        ..Style::default()
+    };
+    let mut f = Frag::default();
+    for s in code.trim_end_matches('\n').split('\n') {
+        // Split rather than word-wrap: spacing in code is significant.
+        let mut rest = cells(s, &st);
+        let mut first = true;
+        while first || !rest.is_empty() {
+            first = false;
+            let (mut n, mut used) = (0, 0);
+            while n < rest.len() && (n == 0 || used + rest[n].w + 2 <= w) {
+                used += rest[n].w;
+                n += 1;
+            }
+            let mut ln = cells(" ", &st);
+            ln.extend(rest.drain(..n));
+            f.lines.push(Line {
+                cells: ln,
+                fill: true,
+                fill_w: w,
+                ..Line::default()
+            });
+        }
+    }
+    f
+}
+
+/// The image destination when an image, possibly inside a link, is all the
+/// paragraph holds apart from whitespace.
+fn standalone(n: Node<'_>) -> Option<String> {
+    let mut found = None;
+    for c in n.children() {
+        let mut inner = c;
+        if let NodeValue::Link(_) = c.data.borrow().value
+            && c.children().count() == 1
+        {
+            inner = c.first_child().unwrap();
+        }
+        match &inner.data.borrow().value {
+            NodeValue::Image(l) if found.is_none() => found = Some(l.url.clone()),
+            NodeValue::Text(t) if t.trim().is_empty() => {}
+            _ => return None,
+        }
+    }
+    found
+}
+
+/// Only these schemes become OSC 8 hyperlinks.
+pub fn safe_url(u: &str) -> Option<String> {
+    let u = clean(u);
+    let lower = u.to_ascii_lowercase();
+    ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+        .then_some(u)
+}
+
+/// The plain text layout, as printed by --dump.
+pub fn dump(f: &Frag) -> String {
+    let mut out = String::new();
+    for ln in &f.lines {
+        out.push_str(ln.plain().trim_end_matches(' '));
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout(src: &str, w: usize) -> Frag {
+        Layouter { src, hooks: None }.layout(w)
+    }
+
+    #[test]
+    fn no_escape_injection() {
+        let src = "# a\x1b]0;x\x07\n\n`\x1b[2J` [l](http://x/\x1b) \u{9b}31m\n\n```\n\x1b_Gx\x1b\\\n```\n";
+        for c in dump(&layout(src, 40)).chars() {
+            assert!(
+                c == '\n' || !(c < '\u{20}' || ('\u{7f}'..'\u{a0}').contains(&c)),
+                "control {c:?} leaked"
+            );
+        }
+    }
+
+    #[test]
+    fn width_never_exceeded() {
+        let src = std::fs::read_to_string("sample.md").unwrap();
+        for w in [30, 40, 80, 145] {
+            for ln in layout(&src, w).lines {
+                assert!(width(&ln.cells) <= w, "w={w}: {:?}", ln.plain());
+            }
+        }
+    }
+
+    #[test]
+    fn blocks() {
+        let got = dump(&layout(
+            "Intro *it*\n\n- [x] done\n- [ ] todo\n\n3. three\n4. four\n\n> quote\n\n| a | b |\n|--:|---|\n| 1 | 2 |\n",
+            40,
+        ));
+        let want = "Intro it\n\n☑ done\n☐ todo\n\n3. three\n4. four\n\n│ quote\n\n┌───┬───┐\n│ a │ b │\n├───┼───┤\n│ 1 │ 2 │\n└───┴───┘\n";
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn wrapping() {
+        let lines: Vec<String> = wrap(&cells("aaa bb cccccccc", &Style::default()), 5)
+            .iter()
+            .map(|l| l.iter().map(|c| c.s.as_str()).collect())
+            .collect();
+        assert_eq!(lines, ["aaa", "bb", "ccccc", "ccc"]);
+    }
+
+    #[test]
+    fn standalone_images() {
+        struct Rec(Vec<String>);
+        impl Hooks for Rec {
+            fn heading(&mut self, _: &str, _: u8, _: usize) -> Option<Frag> {
+                None
+            }
+            fn diagram(&mut self, _: &str, _: usize) -> Result<Frag, String> {
+                Err(String::new())
+            }
+            fn picture(&mut self, dest: &str, _: usize) -> Result<Frag, String> {
+                self.0.push(dest.into());
+                Ok(Frag {
+                    lines: vec![Line::default(); 2],
+                    images: vec![],
+                })
+            }
+        }
+        for (md, want) in [
+            ("![a](x.png)", true),
+            ("  ![a](x.png)  ", true),
+            ("[![a](x.png)](https://e.x)", true),
+            ("see ![a](x.png)", false),
+            ("![a](x.png) ![b](y.png)", false),
+            ("![a](x.png)\ntext", false),
+        ] {
+            let mut rec = Rec(vec![]);
+            Layouter {
+                src: md,
+                hooks: Some(&mut rec),
+            }
+            .layout(40);
+            assert_eq!(rec.0.len() == 1, want, "{md:?}: {:?}", rec.0);
+        }
+    }
+
+    #[test]
+    fn links() {
+        assert_eq!(safe_url("HTTPS://x"), Some("HTTPS://x".into()));
+        assert_eq!(safe_url("javascript:alert(1)"), None);
+        let f = layout("[a](https://e.x) [b](javascript:x)", 40);
+        let links: Vec<_> = f.lines[0]
+            .cells
+            .iter()
+            .map(|c| c.st.link.as_deref().map(str::to_owned))
+            .collect();
+        assert_eq!(links, [Some("https://e.x".into()), None, None]);
+    }
+}
