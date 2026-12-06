@@ -145,6 +145,33 @@ Pictures follow the terminal's colours. When the terminal switches between
 dark and light (mode 2031), mog asks for the new colours and redraws. It
 also asks every 2 seconds, since a new theme of the same kind sends no notice.
 
+## Similar tools
+
+Other viewers draw Markdown with terminal graphics too. Pick by what you need:
+
+- [smd](https://github.com/ryanlewis/smd): Mermaid, headings and display maths
+  as images; recommends Ghostty.
+- [Kitty Markdown Viewer](https://github.com/calii23/kitty-markdown-viewer):
+  made for kitty, with big headings through kitty's text sizing.
+- [markview](https://github.com/luizbafilho/markview): images over Kitty,
+  Sixel or iTerm2, with headings in your terminal's font on Ghostty.
+- [martty](https://github.com/turchenkoalex/martty): large picture headings,
+  for Ghostty.
+- [mddog](https://github.com/qu8n/mddog): draws the whole page as images.
+- [glowm](https://github.com/atani/glowm): Mermaid inline in iTerm2, kitty and
+  Ghostty, with PDF export.
+- [yamdview](https://github.com/jordandelbar/yamdview): Mermaid diagrams as
+  Kitty images.
+- [glow](https://github.com/charmbracelet/glow): styled text in any terminal,
+  with a file browser.
+- [inlyne](https://github.com/Inlyne-Project/inlyne): a GPU-drawn Markdown
+  viewer in its own window.
+
+mog's own angle: everything under a picture stays real text, so headings and
+diagrams can be searched and copied (a diagram copies as its Mermaid source),
+and `--pane` with the [agent skill](skills/mog/SKILL.md) lets agents show
+documents beside the conversation in Rex.
+
 ## Probe your terminal
 
 `kitty_probe.py` checks the features mog relies on:
