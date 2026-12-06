@@ -13,60 +13,89 @@ everything else stays ordinary text you can select, copy and search.
 
 An experiment. It has only been tried in [Rex](https://www.superlogical.com/rex)
 on macOS. Other terminals with Kitty graphics may work but are untested.
-Without graphics support, or with `-no-images`, it falls back to styled text.
+Without graphics support, or with `--no-images`, it falls back to styled text.
+
+Mermaid diagrams are rendered in-process by
+[merman](https://github.com/Latias94/merman), a Rust port of Mermaid, so no
+Node.js or browser is needed. It measures text with your system fonts.
 
 ## Install
 
-Requires Go 1.27 or later.
+Requires Rust 1.95 or later.
 
 ```sh
-go install github.com/dmotylev/mog@latest
+cargo install --git https://github.com/dmotylev/mog
 ```
-
-Mermaid diagrams need [mermaid-cli](https://github.com/mermaid-js/mermaid-cli)
-and a Chrome or Chromium it can drive:
-
-```sh
-npm install -g @mermaid-js/mermaid-cli
-```
-
-On macOS, mog points mmdc at `/Applications/Google Chrome.app` when it is
-installed and `PUPPETEER_EXECUTABLE_PATH` is not set.
 
 ## Use
 
 ```sh
 mog README.md
 mog - < notes.md
+some-command | mog
 ```
 
 | Key | Action |
 | --- | --- |
-| `j` `k` `↓` `↑` `Enter` | Scroll a line |
-| `Space` `f` `b` `PgDn` `PgUp` | Scroll a page |
-| `d` `u` | Scroll half a page |
-| `g` `G` `Home` `End` | Go to start or end |
-| `/` `n` `N` | Search, next, previous |
-| `r` | Reload the file |
-| `q` | Quit |
+| `j` `k` `↓` `↑` `Enter` `ctrl-e` `ctrl-y` | Scroll a line |
+| `ctrl-d` `ctrl-u` `d` `u` | Scroll half a page |
+| `ctrl-f` `ctrl-b` `f` `b` `Space` `PgDn` `PgUp` | Scroll a page |
+| `gg` `G` `Home` `End` | Go to the start or end |
+| `/` `n` `N` | Search, next and previous match |
+| `r` | Reload the file (also automatic when it changes) |
+| `ctrl-l` | Redraw the screen |
+| `?` | Show the keys |
+| `q` `ZZ` | Quit |
 
-| Flag | Meaning |
+Counts work as in vim: `5j`, `3ctrl-d`.
+
+| Option | Meaning |
 | --- | --- |
-| `-theme NAME` | Mermaid theme: `term` (default, built from the terminal's colours), `auto` (`dark` or `default` by background), or any mmdc theme such as `forest` or `neo-dark` |
-| `-mmdc PATH` | mermaid-cli to run (default `$MMDC`, then `mmdc` on `PATH`) |
-| `-font FILE` | TTF, OTF or TTC font for headings (default Go Bold) |
-| `-no-images` | Text only |
-| `-dump COLS` | Print the text layout and exit |
+| `-t`, `--theme NAME` | Mermaid theme: `term` (default, built from the terminal's colours), `auto` (`dark` or `default` by background), or a Mermaid theme such as `forest` or `neutral` |
+| `--font FILE` | TTF, OTF or TTC font for headings (default Go Bold) |
+| `--no-images` | Text only |
+| `--pane[=WHERE]` | Open in a new Rex pane, `right` (default), `left`, `above` or `below`, or a new `tab`; see below |
+| `-c`, `--config FILE` | Settings file (default `~/.config/mog/config.toml`) |
+| `--dump COLS` | Print the text layout and exit |
+
+### Settings
+
+Every key is optional, and command-line options win:
+
+```toml
+# ~/.config/mog/config.toml
+theme = "term"
+font = "~/Library/Fonts/Inter-Bold.ttf"   # relative paths start at this file
+images = true
+pane = "right"   # always open in a new Rex pane; ignored outside Rex
+```
+
+### In a Rex pane, for people and agents
+
+`--pane` opens mog in a new pane next to the current one and returns at once,
+printing the pane's block ID. Quitting mog closes the pane. Piped input works
+too; mog keeps it in a private temporary file that it deletes after reading.
+mog reloads a file that changes, so the pane stays current while the file is
+being edited.
+
+This makes it a way for a coding agent running in Rex to show you a document:
+
+```sh
+mog --pane docs/design.md            # show a file beside the agent
+mog --pane=below CHANGES.md          # or below it
+generate-report | mog --pane         # show generated Markdown
+rex block close "$(mog --pane notes.md)"   # the printed ID closes it later
+```
 
 ## What is drawn how
 
 | Markdown | Rendered as |
 | --- | --- |
 | `#` and `##` headings | Pictures 3 and 2 rows tall, with the real text underneath so copying still works |
-| ` ```mermaid ` blocks | Pictures rendered by mmdc, scaled to fit the pane |
+| ` ```mermaid ` blocks | Pictures rendered by merman, scaled to fit the pane |
 | An image alone in a paragraph | Picture from a local PNG, JPEG, GIF, WebP, BMP or TIFF file |
 | Images inside text, remote images, SVG | `[image: alt]` text; nothing is fetched from the network |
-| Everything else | Styled text: emphasis, code, links, lists, quotes, tables |
+| Everything else | Styled text: emphasis, code, links, lists, tasks, quotes, tables |
 
 Headings fall back to text when the font lacks a glyph, for example CJK.
 
@@ -80,15 +109,18 @@ python3 kitty_probe.py visual   # pictures to inspect, scroll and select
 python3 kitty_probe.py resize   # reports cell size as you resize
 ```
 
+Running mog with `MOG_LOG=FILE` appends the terminal's replies and measured
+sizes to `FILE`.
+
 ## Develop
 
 ```sh
-npm install                     # local mmdc for the optional test
-go test ./...
-MMDC=node_modules/.bin/mmdc go test -run Mermaid ./...
-go run . sample.md
+cargo test
+cargo run --release -- sample.md
+MERMAID_OUT=diagram.png cargo test renders   # save the test diagram
 ```
 
 ## License
 
-MIT
+MIT. The bundled Go Bold font is under the Go font license in
+[fonts/LICENSE-Go-fonts](fonts/LICENSE-Go-fonts).

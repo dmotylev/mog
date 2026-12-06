@@ -8,7 +8,7 @@ Paragraphs stay **ordinary text** with *styles*, `code` and [links](https://merm
 graph LR
   MD[Markdown] --> P{Block type}
   P -->|H1, H2| H[Heading image]
-  P -->|mermaid| M[mmdc PNG]
+  P -->|mermaid| M[merman PNG]
   P -->|other| T[Styled text]
   H --> K[Kitty graphics]
   M --> K
