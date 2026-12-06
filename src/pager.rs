@@ -1,5 +1,6 @@
 //! The interactive pager.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
@@ -10,17 +11,19 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use base64::Engine;
 use image::RgbaImage;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
 
 use crate::images::{decode_image, image_key, local_image};
 use crate::jobs::Jobs;
-use crate::layout::{Frag, Hooks, Layouter, Line, Placed, Style, cells, width};
+use crate::layout::{
+    Frag, Hooks, Layouter, Line, Placed, Style, block_starts, cells, source_frag, width,
+};
 use crate::mermaid::{self, Theme};
 use crate::raster::{Heads, Img, MERMAID_SCALE, Rgb, dark, fit, hex, scaled};
-use crate::term::{Decoder, Event, Tty, is_da1, parse_cell_size, parse_color};
+use crate::term::{Decoder, Event, Mouse, Tty, is_da1, parse_cell_size, parse_color};
 
-const MARGIN: usize = 2;
 const COLOR_QUERY: &str = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[16t";
 /// Asks whether kitty graphics work, with a 1x1 image that is never stored;
 /// DA1 marks the end of the replies.
@@ -29,6 +32,9 @@ const FIRST_ID: u32 = 0x2A0000;
 /// How often the window size and the file are checked, in case a change
 /// came without a signal.
 const POLL: Duration = Duration::from_millis(500);
+/// How often to ask for the colours again. Mode 2031 reports only switches
+/// between dark and light, not a new theme of the same kind.
+const COLOR_CHECK: Duration = Duration::from_secs(2);
 
 const HELP: &[(&str, &str)] = &[
     ("j k ↓ ↑ Enter", "scroll a line"),
@@ -39,6 +45,9 @@ const HELP: &[(&str, &str)] = &[
     ("gg Home", "go to the start"),
     ("G End", "go to the end"),
     ("/ n N", "search, next and previous match"),
+    ("drag", "select; letting go copies"),
+    ("Esc", "clear the search highlight and selection"),
+    ("s", "switch between the page and its Markdown source"),
     ("r", "reload the file"),
     ("ctrl-l", "redraw the screen"),
     ("?", "show this help"),
@@ -113,6 +122,21 @@ impl Gfx {
         im
     }
 
+    /// A translucent pixel of the text colour, stretched over selected
+    /// pictures.
+    fn tint(&mut self) -> Rc<Img> {
+        let fg = if self.fg_ok {
+            self.fg
+        } else if dark(self.bg) {
+            [255; 3]
+        } else {
+            [0; 3]
+        };
+        self.image(format!("tint {}", hex(fg)), move || {
+            RgbaImage::from_pixel(1, 1, image::Rgba([fg[0], fg[1], fg[2], 96]))
+        })
+    }
+
     fn mermaid_theme(&self) -> Theme {
         Theme {
             name: self.theme.clone(),
@@ -123,14 +147,21 @@ impl Gfx {
     }
 
     /// Fits decoded pixels into the pane as one picture.
-    fn picture_frag(&mut self, key: &str, px: Arc<RgbaImage>, scale: f32, w: usize) -> Frag {
+    fn picture_frag(
+        &mut self,
+        key: &str,
+        px: Arc<RgbaImage>,
+        scale: f32,
+        w: usize,
+        text: &str,
+    ) -> Frag {
         let (cw, ch, bg) = (self.cw, self.ch, self.bg);
         let (dw, dh, cols, rows) = fit(px.width(), px.height(), scale, w, cw, ch);
         let key = format!("{key}\n{w} {cw} {ch} {}", hex(bg));
         let im = self.image(key, move || {
             scaled(&px, dw, dh, (cols * cw) as u32, (rows * ch) as u32, bg)
         });
-        Frag::image(rows, cols, im)
+        Frag::image(rows, cols, im, text)
     }
 }
 
@@ -148,21 +179,18 @@ impl Hooks for Gfx {
         let p = plan.clone();
         let im = self.image(key, move || heads.draw(&p, cw, ch, fg, bg));
         let mut f = Frag::default();
-        for ln in &plan.lines {
-            // Real text under the opaque image keeps the heading copyable.
-            f.lines.push(Line {
-                cells: cells(
-                    ln,
-                    &Style {
-                        bold: true,
-                        ..Style::default()
-                    },
-                ),
-                ..Line::default()
-            });
-            for _ in 1..plan.rows {
-                f.blank();
-            }
+        for _ in 0..plan.rows {
+            f.blank();
+        }
+        // Real text under the opaque image keeps the heading copyable.
+        for (ln, row) in plan.lines.iter().zip(plan.line_rows(ch)) {
+            f.lines[row].cells = cells(
+                ln,
+                &Style {
+                    bold: true,
+                    ..Style::default()
+                },
+            );
         }
         f.images.push(Placed {
             line: 0,
@@ -170,6 +198,8 @@ impl Hooks for Gfx {
             rows: f.lines.len(),
             cols: plan.cols,
             img: im,
+            // Copying any part of a picture heading copies all of it.
+            text: plan.lines.join(" "),
         });
         Some(f)
     }
@@ -181,11 +211,11 @@ impl Hooks for Gfx {
         match self.jobs.get(&key, move || mermaid::render(&owned, &theme)) {
             None => Err("rendering diagram…".into()),
             Some(Err(e)) => Err(format!("mermaid: {e}")),
-            Some(Ok(px)) => Ok(self.picture_frag(&key, px, MERMAID_SCALE, w)),
+            Some(Ok(px)) => Ok(self.picture_frag(&key, px, MERMAID_SCALE, w, src)),
         }
     }
 
-    fn picture(&mut self, dest: &str, w: usize) -> Result<Frag, String> {
+    fn picture(&mut self, dest: &str, alt: &str, w: usize) -> Result<Frag, String> {
         let Some(path) = local_image(dest, &self.dir) else {
             return Err(String::new()); // remote images are not fetched
         };
@@ -197,7 +227,7 @@ impl Hooks for Gfx {
         match self.jobs.get(&key, move || decode_image(&path)) {
             None => Err("loading image…".into()),
             Some(Err(e)) => Err(format!("image {name}: {e}")),
-            Some(Ok(px)) => Ok(self.picture_frag(&key, px, 1.0, w)),
+            Some(Ok(px)) => Ok(self.picture_frag(&key, px, 1.0, w, alt)),
         }
     }
 }
@@ -219,7 +249,20 @@ pub struct Pager {
 
     query: String,
     typing: bool,
-    matched: Option<usize>,
+    /// The current search match: its line and starting column.
+    matched: Option<(usize, usize)>,
+    /// Highlight matches of the query, until Esc, as vim's hlsearch does.
+    hl: bool,
+    /// The scroll position last drawn.
+    drawn_top: Option<usize>,
+    /// Mouse selection in document (line, column) positions: where it
+    /// started and where it is now.
+    sel: Option<((usize, usize), (usize, usize))>,
+    dragging: bool,
+    /// Show the Markdown source instead of the rendered page.
+    source: bool,
+    /// Whether selection tints are placed over pictures.
+    tinted: bool,
     message: String,
     help: bool,
     count: Option<usize>,
@@ -231,9 +274,9 @@ struct Screen(Arc<Tty>);
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = self
-            .0
-            .write(b"\x1b[0m\x1b[?2026l\x1b[?25h\x1b[?1007l\x1b[?1049l");
+        let _ = self.0.write(
+            b"\x1b[0m\x1b[?2026l\x1b[?25h\x1b[?2031l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l",
+        );
     }
 }
 
@@ -263,6 +306,12 @@ impl Pager {
             query: String::new(),
             typing: false,
             matched: None,
+            hl: false,
+            drawn_top: None,
+            sel: None,
+            dragging: false,
+            source: false,
+            tinted: false,
             message: String::new(),
             help: false,
             count: None,
@@ -316,7 +365,9 @@ impl Pager {
             }
         });
 
-        tty.write(b"\x1b[?1049h\x1b[?1007h\x1b[2J")
+        // Mouse reporting: mog makes its own selection, which scrolls with
+        // the text, instead of the terminal's, which stays on screen.
+        tty.write(b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2031h\x1b[2J")
             .map_err(|e| e.to_string())?;
         let screen = Screen(Arc::clone(&tty));
 
@@ -384,6 +435,7 @@ impl Pager {
         };
         let start = Instant::now();
         let mut poll = start + POLL;
+        let mut colors = start + COLOR_CHECK;
         loop {
             if st.redraw {
                 self.draw(&mut b);
@@ -428,6 +480,9 @@ impl Pager {
                 // A pane that is not on screen yet does not report colours.
                 if !self.gfx.bg_ok && now < start + Duration::from_secs(10) {
                     b.extend_from_slice(COLOR_QUERY.as_bytes());
+                } else if colors <= now {
+                    colors = now + COLOR_CHECK;
+                    b.extend_from_slice(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
                 }
                 if self.file_changed() {
                     self.reload(&mut b);
@@ -437,8 +492,7 @@ impl Pager {
             if st.resized {
                 // Colours may arrive only once a pane is shown.
                 b.extend_from_slice(COLOR_QUERY.as_bytes());
-                b.extend_from_slice(b"\x1b[2J");
-                self.placed.clear(); // 2J also removes placements
+                self.clear(&mut b);
             }
             if st.resized || st.relayout {
                 self.relayout(&mut b);
@@ -454,6 +508,15 @@ impl Pager {
             Msg::Input(Event::Key(k)) => {
                 st.quit |= self.key(&k, b);
                 st.redraw = true;
+            }
+            Msg::Input(Event::Mouse(m)) => {
+                self.mouse(m, b);
+                st.redraw = true;
+            }
+            // Mode 2031: the terminal switched between dark and light.
+            Msg::Input(Event::Reply(r)) if r.starts_with("[?997;") => {
+                debug(&format!("colour scheme changed {r:?}"));
+                b.extend_from_slice(COLOR_QUERY.as_bytes());
             }
             Msg::Input(Event::Reply(r)) => {
                 let g = &self.gfx;
@@ -524,11 +587,18 @@ impl Pager {
         } else {
             None
         };
-        self.doc = Layouter {
-            src: &self.src,
-            hooks,
-        }
-        .layout(self.cols.saturating_sub(2 * MARGIN).max(1));
+        self.sel = None; // positions refer to the old layout
+        self.dragging = false;
+        let w = self.cols.max(1);
+        self.doc = if self.source {
+            source_frag(&self.src, w)
+        } else {
+            Layouter {
+                src: &self.src,
+                hooks,
+            }
+            .layout(w)
+        };
         self.matched = None;
         self.top = 0;
         if let Some(i) = self.doc.lines.iter().position(|l| l.src == anchor) {
@@ -556,7 +626,28 @@ impl Pager {
     }
 
     fn bottom_line(&self) -> bool {
-        self.typing || !self.message.is_empty()
+        self.typing || !self.message.is_empty() || self.hl
+    }
+
+    /// Every match in document order, as (line, column).
+    fn all_matches(&self) -> Vec<(usize, usize)> {
+        (0..self.doc.lines.len())
+            .flat_map(|i| self.match_cols(i).into_iter().map(move |c| (i, c)))
+            .collect()
+    }
+
+    /// Search status for the bottom line, as in `"word" 12/30 (in image)`.
+    fn search_status(&self) -> String {
+        let all = self.all_matches();
+        let at = self.matched.and_then(|m| all.iter().position(|&x| x == m));
+        let mut s = match at {
+            Some(k) => format!("\"{}\" {}/{}", self.query, k + 1, all.len()),
+            None => format!("\"{}\" {} matches", self.query, all.len()),
+        };
+        if self.matched.is_some_and(|(i, _)| self.in_picture(i)) {
+            s.push_str(" (in image)");
+        }
+        s
     }
 
     fn body(&self) -> usize {
@@ -591,18 +682,30 @@ impl Pager {
             }
         }
         b.extend_from_slice(b"\x1b[?2026h\x1b[?25l");
+        if let Some(prev) = self.drawn_top.filter(|&p| p != self.top) {
+            // Scroll the screen itself, not only its contents, so the
+            // terminal can move or drop its own text selection with the text.
+            let n = prev.abs_diff(self.top).min(self.rows);
+            let dir = if self.top > prev { 'S' } else { 'T' };
+            let _ = write!(b, "\x1b[{n}{dir}");
+        }
+        self.drawn_top = Some(self.top);
         for y in 0..self.rows {
             let _ = write!(b, "\x1b[{};1H\x1b[0m\x1b[K", y + 1);
             let i = self.top + y;
             if y >= self.body() || i >= self.doc.lines.len() {
                 continue;
             }
-            if self.matched == Some(i) {
-                b.extend_from_slice("\x1b[7m▶\x1b[0m ".as_bytes());
-            } else {
-                b.extend_from_slice(&b"  "[..MARGIN]);
+            let line = &self.doc.lines[i];
+            let mut shown = Cow::Borrowed(line);
+            if self.hl {
+                let current = self.matched.filter(|m| m.0 == i).map(|m| m.1);
+                shown = Cow::Owned(highlight(&shown, &self.query, current));
             }
-            self.write_line(b, &self.doc.lines[i], self.cols.saturating_sub(MARGIN));
+            if let Some((from, to)) = self.selected_cols(i) {
+                shown = Cow::Owned(select(&shown, from, to));
+            }
+            self.write_line(b, &shown, self.cols);
         }
         let (cw, ch) = (self.gfx.cw, self.gfx.ch);
         let mut now = HashSet::new();
@@ -610,7 +713,7 @@ impl Pager {
             let skip = self.top.saturating_sub(p.line);
             let row = p.line.saturating_sub(self.top);
             let n = (p.rows - skip).min(self.body() - row);
-            let cols = p.cols.min(self.cols.saturating_sub(MARGIN + p.col));
+            let cols = p.cols.min(self.cols.saturating_sub(p.col));
             if n == 0 || cols == 0 {
                 continue;
             }
@@ -619,7 +722,7 @@ impl Pager {
                 b,
                 "\x1b[{};{}H\x1b_Ga=p,q=2,C=1,i={},p=1,x=0,y={},w={},h={},c={cols},r={n}\x1b\\",
                 row + 1,
-                MARGIN + p.col + 1,
+                p.col + 1,
                 p.img.id,
                 skip * ch,
                 cols * cw,
@@ -631,7 +734,16 @@ impl Pager {
             let _ = write!(b, "\x1b_Ga=d,d=i,q=2,i={id},p=1\x1b\\");
         }
         self.placed = now;
+        self.draw_selected_pictures(b);
         self.draw_bottom(b);
+        // The cursor rests on the current match, as in vim.
+        if let Some((line, col)) = self.matched.filter(|_| self.hl && !self.typing)
+            && line >= self.top
+            && line < self.top + self.body()
+            && !self.in_picture(line)
+        {
+            let _ = write!(b, "\x1b[{};{}H\x1b[?25h", line - self.top + 1, col + 1);
+        }
         b.extend_from_slice(b"\x1b[?2026l");
     }
 
@@ -641,6 +753,8 @@ impl Pager {
         }
         let (text, st) = if self.typing {
             (format!("/{}", self.query), Style::default())
+        } else if self.message.is_empty() {
+            (self.search_status(), Style::default())
         } else {
             (
                 self.message.clone(),
@@ -671,11 +785,19 @@ impl Pager {
         }
     }
 
-    fn draw_help(&mut self, b: &mut Vec<u8>) {
-        for id in self.placed.drain() {
-            let _ = write!(b, "\x1b_Ga=d,d=i,q=2,i={id},p=1\x1b\\");
+    /// Clears the screen. Rex may drop pictures along with their
+    /// placements, so all of them are sent again when next shown.
+    fn clear(&mut self, b: &mut Vec<u8>) {
+        b.extend_from_slice(b"\x1b[2J");
+        self.placed.clear();
+        for im in self.gfx.imgs.values() {
+            im.sent.set(false);
         }
-        b.extend_from_slice(b"\x1b[?2026h\x1b[?25l\x1b[0m\x1b[2J");
+    }
+
+    fn draw_help(&mut self, b: &mut Vec<u8>) {
+        b.extend_from_slice(b"\x1b[?2026h\x1b[?25l\x1b[0m");
+        self.clear(b);
         let key_w = HELP
             .iter()
             .map(|(k, _)| cells(k, &Style::default()).len())
@@ -714,14 +836,14 @@ impl Pager {
             },
         ));
         for (y, cs) in lines.into_iter().take(self.rows).enumerate() {
-            let _ = write!(b, "\x1b[{};{}H", y + 1, MARGIN + 1);
+            let _ = write!(b, "\x1b[{};1H", y + 1);
             self.write_line(
                 b,
                 &Line {
                     cells: cs,
                     ..Line::default()
                 },
-                self.cols.saturating_sub(MARGIN),
+                self.cols,
             );
         }
         b.extend_from_slice(b"\x1b[?2026l");
@@ -765,11 +887,21 @@ impl Pager {
             (to.italic, ";3"),
             (to.under, ";4"),
             (to.strike, ";9"),
+            (to.mark, ";7"),
+            (to.found == 1, ";30;43"),
+            (to.found == 2, ";1;97;41"),
             (to.accent, ";36"),
         ] {
             if on {
                 b.extend_from_slice(code.as_bytes());
             }
+        }
+        if let Some(i) = to.fg {
+            let _ = match i {
+                0..8 => write!(b, ";{}", 30 + i),
+                8..16 => write!(b, ";{}", 90 + i - 8),
+                _ => write!(b, ";38;5;{i}"),
+            };
         }
         if to.code {
             let bg = self.gfx.bg;
@@ -782,44 +914,272 @@ impl Pager {
                     }
                 };
                 let _ = write!(b, ";48;2;{};{};{}", mix(bg[0]), mix(bg[1]), mix(bg[2]));
-            } else {
+            } else if to.fg.is_none() {
                 b.extend_from_slice(b";33");
             }
         }
         b.push(b'm');
     }
 
+    fn in_picture(&self, line: usize) -> bool {
+        self.doc
+            .images
+            .iter()
+            .any(|p| (p.line..p.line + p.rows).contains(&line))
+    }
+
+    /// Starting columns of the query's matches on line `i`. A match only in
+    /// text that is not drawn, such as under a picture, counts as column 0.
+    fn match_cols(&self, i: usize) -> Vec<usize> {
+        let ln = &self.doc.lines[i];
+        let cols: Vec<usize> = occurrences(ln, &self.query)
+            .iter()
+            .map(|&(start, _)| column(ln, start))
+            .collect();
+        if cols.is_empty()
+            && ln
+                .searchable()
+                .to_lowercase()
+                .contains(&self.query.to_lowercase())
+        {
+            return vec![0];
+        }
+        cols
+    }
+
+    /// Moves to the next match in direction `dir`, match by match.
     fn search(&mut self, dir: isize) {
-        let n = self.doc.lines.len() as isize;
+        let n = self.doc.lines.len();
         if self.query.is_empty() || n == 0 {
             return;
         }
-        let start = match self.matched {
-            Some(m) => m as isize,
-            None if dir > 0 => self.top as isize - 1,
-            None => self.top as isize,
+        // Where to search from: the current match, or the top of the view.
+        let (line, col) = match self.matched {
+            Some((l, c)) => (l, c as isize),
+            None if dir > 0 => (self.top.min(n - 1), -1),
+            None => (self.top.min(n - 1), 0),
         };
-        let q = self.query.to_lowercase();
-        for k in 1..=n {
-            let i = (start + dir * k).rem_euclid(n) as usize;
-            if self.doc.lines[i].plain().to_lowercase().contains(&q) {
-                self.matched = Some(i);
-                if i < self.top || i >= self.top + self.body() {
-                    self.top = i.saturating_sub(self.body() / 3);
-                    self.clamp();
-                }
-                return;
+        for k in 0..=n {
+            let i = (line as isize + dir * k as isize).rem_euclid(n as isize) as usize;
+            let cols = self.match_cols(i);
+            let pick = match (k, dir > 0) {
+                (0, true) => cols.into_iter().find(|&c| c as isize > col),
+                (0, false) => cols.into_iter().rev().find(|&c| (c as isize) < col),
+                (_, true) => cols.into_iter().next(),
+                (_, false) => cols.into_iter().next_back(),
+            };
+            let Some(c) = pick else { continue };
+            self.matched = Some((i, c));
+            self.hl = true;
+            if i < self.top || i >= self.top + self.body() {
+                self.top = i.saturating_sub(self.body() / 3);
+                self.clamp();
             }
+            return;
         }
         self.matched = None;
+        self.hl = false;
         self.message = format!("not found: {}", self.query);
+    }
+
+    /// Switches between the page and its source, keeping the same block at
+    /// the top of the view.
+    fn toggle_source(&mut self, b: &mut Vec<u8>) {
+        let starts = block_starts(&self.src);
+        let here = self.doc.lines.get(self.top).map_or(0, |l| l.src);
+        // Line `src` is a block index on the page and a source line in the
+        // source view; translate it to the other one.
+        let target = if self.source {
+            starts.iter().rposition(|&s| s <= here).unwrap_or(0)
+        } else {
+            starts.get(here).copied().unwrap_or(0)
+        };
+        self.source = !self.source;
+        self.relayout(b);
+        self.top = self
+            .doc
+            .lines
+            .iter()
+            .position(|l| l.src == target)
+            .unwrap_or(0);
+        self.clamp();
+        self.drawn_top = None;
+        self.clear(b);
+    }
+
+    /// Tints pictures the selection touches, since the selected text under
+    /// them cannot be seen: a translucent 1x1 image stretched over each.
+    fn draw_selected_pictures(&mut self, b: &mut Vec<u8>) {
+        let touched: Vec<(usize, usize, usize, usize)> = match self.selection() {
+            Some((s, e)) => self
+                .doc
+                .images
+                .iter()
+                .filter(|p| self.visible(p) && p.line <= e.0 && s.0 < p.line + p.rows)
+                .map(|p| {
+                    let skip = self.top.saturating_sub(p.line);
+                    let row = p.line.saturating_sub(self.top);
+                    let rows = (p.rows - skip).min(self.body() - row);
+                    (
+                        row,
+                        p.col,
+                        rows,
+                        p.cols.min(self.cols.saturating_sub(p.col)),
+                    )
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        if touched.is_empty() && !self.tinted {
+            return;
+        }
+        let tint = self.gfx.tint();
+        let _ = write!(b, "\x1b_Ga=d,d=i,q=2,i={}\x1b\\", tint.id);
+        self.tinted = !touched.is_empty();
+        if !self.tinted {
+            return;
+        }
+        if !tint.sent.get() {
+            tint.transmit(b);
+        }
+        for (k, (row, col, rows, cols)) in touched.into_iter().enumerate() {
+            if rows == 0 || cols == 0 {
+                continue;
+            }
+            let _ = write!(
+                b,
+                "\x1b[{};{}H\x1b_Ga=p,q=2,C=1,z=1,i={},p={},c={cols},r={rows}\x1b\\",
+                row + 1,
+                col + 1,
+                tint.id,
+                k + 1
+            );
+        }
+    }
+
+    /// The selection in order, start first.
+    fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (a, h) = self.sel?;
+        (a != h).then(|| if a <= h { (a, h) } else { (h, a) })
+    }
+
+    /// The selected columns of document line `i`, inclusive.
+    fn selected_cols(&self, i: usize) -> Option<(usize, usize)> {
+        let (s, e) = self.selection()?;
+        if i < s.0 || i > e.0 {
+            return None;
+        }
+        let from = if i == s.0 { s.1 } else { 0 };
+        let to = if i == e.0 { e.1 } else { usize::MAX };
+        Some((from, to))
+    }
+
+    /// The document position under a mouse report.
+    fn position(&self, m: Mouse) -> (usize, usize) {
+        let last = self.doc.lines.len().saturating_sub(1);
+        ((self.top + m.row).min(last), m.col)
+    }
+
+    fn mouse(&mut self, m: Mouse, b: &mut Vec<u8>) {
+        if self.help {
+            if !m.release {
+                self.key("esc", b);
+            }
+            return;
+        }
+        match m.button {
+            64 | 65 => {
+                self.scroll(if m.button == 64 { -3 } else { 3 });
+                if self.dragging {
+                    let pos = self.position(m);
+                    if let Some(sel) = &mut self.sel {
+                        sel.1 = pos;
+                    }
+                }
+            }
+            0 if !m.release => {
+                self.message.clear();
+                let pos = self.position(m);
+                self.sel = Some((pos, pos));
+                self.dragging = true;
+            }
+            32 if self.dragging => {
+                // Dragging against the top or bottom edge scrolls.
+                if m.row == 0 {
+                    self.scroll(-1);
+                } else if m.row + 1 >= self.body() {
+                    self.scroll(1);
+                }
+                let pos = self.position(m);
+                if let Some(sel) = &mut self.sel {
+                    sel.1 = pos;
+                }
+            }
+            0 if self.dragging => {
+                self.dragging = false;
+                if self.selection().is_none() {
+                    self.sel = None; // a click
+                    return;
+                }
+                let text = self.selected_text();
+                let data = base64::engine::general_purpose::STANDARD.encode(&text);
+                let _ = write!(b, "\x1b]52;c;{data}\x1b\\");
+                let n = text.lines().count();
+                self.message = format!("copied {n} line{}", if n == 1 { "" } else { "s" });
+            }
+            _ => {}
+        }
+    }
+
+    /// The selected text. A picture with text of its own, such as a
+    /// diagram, gives that text once; blank rows under pictures are left out.
+    fn selected_text(&self) -> String {
+        let Some((s, e)) = self.selection() else {
+            return String::new();
+        };
+        let mut out: Vec<String> = Vec::new();
+        let mut pictures = HashSet::new();
+        for i in s.0..=e.0 {
+            let pic = self
+                .doc
+                .images
+                .iter()
+                .enumerate()
+                .find(|(_, p)| (p.line..p.line + p.rows).contains(&i));
+            if let Some((k, p)) = pic
+                && !p.text.is_empty()
+            {
+                if pictures.insert(k) {
+                    out.push(p.text.clone());
+                }
+                continue;
+            }
+            let Some((from, to)) = self.selected_cols(i) else {
+                continue;
+            };
+            let mut col = 0;
+            let mut text = String::new();
+            for c in &self.doc.lines[i].cells {
+                if col >= from && col <= to {
+                    text.push_str(&c.s);
+                }
+                col += c.w;
+            }
+            let text = text.trim_end().to_string();
+            if pic.is_some() && text.is_empty() {
+                continue;
+            }
+            out.push(text);
+        }
+        out.join("\n")
     }
 
     /// Handles a key press and reports whether to quit.
     fn key(&mut self, k: &str, b: &mut Vec<u8>) -> bool {
         if self.help {
             self.help = false;
-            b.extend_from_slice(b"\x1b[2J");
+            self.drawn_top = None;
+            self.clear(b);
             return false;
         }
         self.message.clear();
@@ -872,11 +1232,14 @@ impl Pager {
             "n" => self.search(1),
             "N" => self.search(-1),
             "?" => self.help = true,
-            "ctrl-l" => {
-                b.extend_from_slice(b"\x1b[2J");
-                self.placed.clear();
+            "esc" => {
+                self.hl = false;
+                self.matched = None;
+                self.sel = None;
             }
+            "ctrl-l" => self.clear(b),
             "r" => self.reload(b),
+            "s" => self.toggle_source(b),
             _ => {}
         }
         self.clamp();
@@ -894,6 +1257,66 @@ fn debug(msg: &str) {
     {
         let _ = writeln!(f, "{msg}");
     }
+}
+
+/// The line with cells from column `from` to `to`, inclusive, selected.
+fn select(ln: &Line, from: usize, to: usize) -> Line {
+    let mut out = ln.clone();
+    let mut col = 0;
+    for c in &mut out.cells {
+        if col >= from && col <= to {
+            c.st.mark = true;
+        }
+        col += c.w;
+    }
+    out
+}
+
+/// Cell index ranges, inclusive, of case-insensitive matches of `query`.
+fn occurrences(ln: &Line, query: &str) -> Vec<(usize, usize)> {
+    let q = query.to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    // Lowercased text, with the cell each byte came from.
+    let mut text = String::new();
+    let mut owner = Vec::new();
+    for (k, c) in ln.cells.iter().enumerate() {
+        let low = c.s.to_lowercase();
+        owner.extend(std::iter::repeat_n(k, low.len()));
+        text.push_str(&low);
+    }
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = text[from..].find(&q) {
+        let start = from + at;
+        let end = start + q.len();
+        out.push((owner[start], owner[end - 1]));
+        from = end;
+    }
+    out
+}
+
+/// The screen column where cell `k` starts.
+fn column(ln: &Line, k: usize) -> usize {
+    ln.cells[..k].iter().map(|c| c.w).sum()
+}
+
+/// The line with its search matches marked; the one starting at column
+/// `current`, if any, is marked as the current match.
+fn highlight(ln: &Line, query: &str, current: Option<usize>) -> Line {
+    let mut out = ln.clone();
+    for (start, end) in occurrences(ln, query) {
+        let kind = if current == Some(column(ln, start)) {
+            2
+        } else {
+            1
+        };
+        for c in &mut out.cells[start..=end] {
+            c.st.found = kind;
+        }
+    }
+    out
 }
 
 fn stamp(path: &std::path::Path) -> Option<(u64, SystemTime)> {
@@ -944,6 +1367,7 @@ mod tests {
                 rows: 10,
                 cols: 2,
                 img: img(7),
+                text: String::new(),
             }],
         );
         p.top = 3;
@@ -951,16 +1375,112 @@ mod tests {
         p.draw(&mut b);
         let s = String::from_utf8_lossy(&b);
         assert!(
-            s.contains("\x1b[1;3H\x1b_Ga=p,q=2,C=1,i=7,p=1,x=0,y=90,w=40,h=225,c=2,r=5"),
+            s.contains("\x1b[1;1H\x1b_Ga=p,q=2,C=1,i=7,p=1,x=0,y=90,w=40,h=225,c=2,r=5"),
             "{s:?}"
         );
         p.top = 12;
         b.clear();
         p.draw(&mut b);
+        let s = String::from_utf8_lossy(&b);
+        assert!(s.contains("\x1b[5S"), "scrolling scrolls the screen: {s:?}");
+        assert!(!s.contains("a=p,q=2,C=1,i=7"), "offscreen image placed");
+        b.clear();
+        p.draw(&mut b);
         assert!(
-            String::from_utf8_lossy(&b).contains("a=d,d=i,q=2,i=7"),
-            "offscreen image not removed"
+            !String::from_utf8_lossy(&b).contains("\x1b[5S"),
+            "no scroll without moving"
         );
+    }
+
+    #[test]
+    fn mouse_selection_copies() {
+        let line = |t: &str| Line {
+            cells: cells(t, &Style::default()),
+            ..Line::default()
+        };
+        let mut p = pager(0, vec![]);
+        p.doc.lines = vec![line("first line"), line(""), line(""), line("last line")];
+        p.doc.images.push(Placed {
+            line: 1,
+            col: 0,
+            rows: 2,
+            cols: 4,
+            img: img(9),
+            text: "graph LR\n  A --> B".into(),
+        });
+        let m = |button, col, row, release| Mouse {
+            button,
+            col,
+            row,
+            release,
+        };
+        let mut b = Vec::new();
+        p.mouse(m(0, 6, 0, false), &mut b);
+        p.mouse(m(32, 3, 3, false), &mut b);
+        p.mouse(m(0, 3, 3, true), &mut b);
+        let s = String::from_utf8_lossy(&b).into_owned();
+        let want =
+            base64::engine::general_purpose::STANDARD.encode("line\ngraph LR\n  A --> B\nlast");
+        assert!(s.contains(&format!("\x1b]52;c;{want}\x1b\\")), "{s:?}");
+        assert_eq!(p.message, "copied 4 lines");
+        assert_eq!(p.selected_cols(0), Some((6, usize::MAX)));
+        b.clear();
+        p.mouse(m(0, 1, 0, false), &mut b);
+        p.mouse(m(0, 1, 0, true), &mut b);
+        assert!(p.sel.is_none() && b.is_empty(), "a click copies nothing");
+    }
+
+    #[test]
+    fn source_toggle_keeps_place() {
+        let mut p = pager(0, vec![]);
+        p.src = (0..40).map(|i| format!("Paragraph {i}.\n\n")).collect();
+        let mut b = Vec::new();
+        p.relayout(&mut b);
+        p.top = 20; // block 10 on the page
+        p.key("s", &mut b);
+        assert!(p.source);
+        assert_eq!(p.doc.lines[p.top].plain(), "Paragraph 10.");
+        p.key("s", &mut b);
+        assert!(!p.source);
+        assert_eq!(p.doc.lines[p.top].plain(), "Paragraph 10.");
+    }
+
+    #[test]
+    fn highlights_matches() {
+        let ln = Line {
+            cells: cells("Ab ab x", &Style::default()),
+            ..Line::default()
+        };
+        let marks: String = highlight(&ln, "AB", Some(3))
+            .cells
+            .iter()
+            .map(|c| (b'0' + c.st.found) as char)
+            .collect();
+        assert_eq!(marks, "1102200");
+    }
+
+    #[test]
+    fn search_steps_through_matches() {
+        let mut p = pager(0, vec![]);
+        p.doc.lines = ["a x a", "b", "x a"]
+            .iter()
+            .map(|t| Line {
+                cells: cells(t, &Style::default()),
+                ..Line::default()
+            })
+            .collect();
+        p.query = "a".into();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            p.search(1);
+            seen.push(p.matched.unwrap());
+        }
+        assert_eq!(seen, [(0, 0), (0, 4), (2, 2), (0, 0)]);
+        assert_eq!(p.search_status(), "\"a\" 1/3");
+        p.search(-1);
+        assert_eq!(p.matched, Some((2, 2)));
+        p.search(-1);
+        assert_eq!(p.matched, Some((0, 4)));
     }
 
     #[test]

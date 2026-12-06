@@ -19,6 +19,12 @@ pub struct Style {
     pub code: bool,
     pub dim: bool,
     pub accent: bool,
+    /// Reverse video, for the mouse selection.
+    pub mark: bool,
+    /// A search match: 1 for any, 2 for the current one.
+    pub found: u8,
+    /// A terminal palette colour, 0 to 255.
+    pub fg: Option<u8>,
     pub link: Option<Rc<str>>,
 }
 
@@ -46,11 +52,24 @@ pub struct Line {
     /// Extend the code background to `fill_w` columns.
     pub fill: bool,
     pub fill_w: usize,
+    /// Text that is searched but not drawn, such as what did not fit under
+    /// a picture.
+    pub extra: String,
 }
 
 impl Line {
     pub fn plain(&self) -> String {
         self.cells.iter().map(|c| c.s.as_str()).collect()
+    }
+
+    /// The drawn text and the extra text, for searching.
+    pub fn searchable(&self) -> String {
+        let mut s = self.plain();
+        if !self.extra.is_empty() {
+            s.push(' ');
+            s.push_str(&self.extra);
+        }
+        s
     }
 }
 
@@ -62,6 +81,9 @@ pub struct Placed {
     pub rows: usize,
     pub cols: usize,
     pub img: Rc<Img>,
+    /// What copying the picture gives, such as a diagram's source; empty
+    /// when the text under it is enough.
+    pub text: String,
 }
 
 /// A laid-out piece of the document.
@@ -72,16 +94,40 @@ pub struct Frag {
 }
 
 impl Frag {
-    /// A block of `rows` empty lines covered by one image.
-    pub fn image(rows: usize, cols: usize, img: Rc<Img>) -> Frag {
+    /// A block of `rows` lines covered by one image. `text` goes underneath,
+    /// wrapped to the image's width, so it can be searched and copied; all of it
+    /// is also searched as one line, including what does not fit.
+    pub fn image(rows: usize, cols: usize, img: Rc<Img>, text: &str) -> Frag {
+        let mut lines = vec![Line::default(); rows];
+        let mut wrapped = text
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .flat_map(|l| wrap(&cells(l, &Style::default()), cols));
+        for ln in lines.iter_mut() {
+            match wrapped.next() {
+                Some(cs) => ln.cells = cs,
+                None => break,
+            }
+        }
+        if let Some(last) = lines.last_mut() {
+            // All of it, unwrapped, so words split by wrapping are found too.
+            last.extra = clean(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
         Frag {
-            lines: vec![Line::default(); rows],
+            lines,
             images: vec![Placed {
                 line: 0,
                 col: 0,
                 rows,
                 cols,
                 img,
+                text: text
+                    .trim_end()
+                    .lines()
+                    .map(clean)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
             }],
         }
     }
@@ -203,7 +249,7 @@ pub trait Hooks {
     fn diagram(&mut self, src: &str, w: usize) -> Result<Frag, String>;
     /// An image alone in its paragraph; `Err` holds a note, possibly empty,
     /// shown above the alt text.
-    fn picture(&mut self, dest: &str, w: usize) -> Result<Frag, String>;
+    fn picture(&mut self, dest: &str, alt: &str, w: usize) -> Result<Frag, String>;
 }
 
 pub struct Layouter<'a> {
@@ -219,6 +265,8 @@ fn options() -> Options<'static> {
     o.extension.table = true;
     o.extension.autolink = true;
     o.extension.tasklist = true;
+    // Any character between the brackets, for alternate checkboxes.
+    o.parse.relaxed_tasklist_matching = true;
     o
 }
 
@@ -291,8 +339,12 @@ impl Layouter<'_> {
                         ..Style::default()
                     },
                 );
-                self.children(n, w.saturating_sub(2), false)
-                    .prefix(&bar, &bar)
+                let mut f = self.children(n, w.saturating_sub(2), false);
+                // Quoted prose is italic; code inside a quote stays upright.
+                for c in f.lines.iter_mut().flat_map(|l| &mut l.cells) {
+                    c.st.italic |= !c.st.code;
+                }
+                f.prefix(&bar, &bar)
             }
             NodeValue::List(list) => self.list(n, list.list_type, list.start, list.tight, w),
             NodeValue::ThematicBreak(_) => text_frag(
@@ -315,12 +367,12 @@ impl Layouter<'_> {
                         Ok(f) => return f,
                         Err(note) => {
                             let mut f = text_frag(&cells(&note, &note_style()), w);
-                            f.append(code_frag(&cb.literal, w));
+                            f.append(code_frag(&cb.literal, "", w));
                             return f;
                         }
                     }
                 }
-                code_frag(&cb.literal, w)
+                code_frag(&cb.literal, lang, w)
             }
             NodeValue::HtmlBlock(h) => {
                 let mut f = Frag::default();
@@ -340,10 +392,10 @@ impl Layouter<'_> {
             }
             NodeValue::Table(t) => self.table(n, &t.alignments, w),
             NodeValue::Paragraph => {
-                if let Some(dest) = standalone(n)
+                if let Some((dest, alt)) = standalone(n)
                     && let Some(hooks) = self.hooks.as_mut()
                 {
-                    let note = match hooks.picture(&dest, w) {
+                    let note = match hooks.picture(&dest, &alt, w) {
                         Ok(f) => return f,
                         Err(note) => note,
                     };
@@ -376,19 +428,12 @@ impl Layouter<'_> {
     ) -> Frag {
         let mut f = Frag::default();
         for (i, c) in n.children().enumerate() {
-            let mark = match &c.data.borrow().value {
-                NodeValue::TaskItem(t) if t.symbol.is_some() => "☑ ".to_string(),
-                NodeValue::TaskItem(_) => "☐ ".to_string(),
-                _ if kind == ListType::Ordered => format!("{}. ", start + i),
-                _ => "• ".to_string(),
+            let (mark, mark_st, text_st) = match &c.data.borrow().value {
+                NodeValue::TaskItem(t) => task(t.symbol),
+                _ if kind == ListType::Ordered => (format!("{}. ", start + i), accent(), None),
+                _ => ("• ".to_string(), accent(), None),
             };
-            let m = cells(
-                &mark,
-                &Style {
-                    accent: true,
-                    ..Style::default()
-                },
-            );
+            let m = cells(&mark, &mark_st);
             let pad = cells(&" ".repeat(width(&m)), &Style::default());
             if i > 0 && !tight {
                 f.blank();
@@ -396,6 +441,11 @@ impl Layouter<'_> {
             let mut item = self.children(c, w.saturating_sub(width(&m)), tight);
             if item.lines.is_empty() {
                 item.blank();
+            }
+            if let Some(f) = text_st {
+                for c in item.lines.iter_mut().flat_map(|l| l.cells.iter_mut()) {
+                    f(&mut c.st);
+                }
             }
             f.append(item.prefix(&m, &pad));
         }
@@ -514,6 +564,53 @@ impl Layouter<'_> {
     }
 }
 
+fn accent() -> Style {
+    Style {
+        accent: true,
+        ..Style::default()
+    }
+}
+
+/// How a task item looks, after the alternate checkboxes of Obsidian's
+/// Minimal theme: one plain glyph per state in a palette colour, with the
+/// item's text dimmed or struck through when it is settled.
+/// A change applied to every cell of an item's text.
+type Restyle = fn(&mut Style);
+
+fn task(symbol: Option<char>) -> (String, Style, Option<Restyle>) {
+    let fg = |i: u8| Style {
+        fg: Some(i),
+        ..Style::default()
+    };
+    let dim = Style {
+        dim: true,
+        ..Style::default()
+    };
+    let settled: Restyle = |s| s.dim = true;
+    let canceled: Restyle = |s| {
+        s.dim = true;
+        s.strike = true;
+    };
+    let (glyph, st, text) = match symbol {
+        None | Some(' ') => ("○".to_string(), Style::default(), None),
+        Some('/') => ("◐".into(), accent(), None),
+        Some('x' | 'X') => ("●".into(), accent(), Some(settled)),
+        Some('-') => ("–".into(), dim, Some(canceled)),
+        Some('>') => ("→".into(), dim, Some(settled)),
+        Some('<') => ("←".into(), dim, Some(settled)),
+        Some('*') => ("★".into(), fg(3), None),
+        Some('"') => ("“".into(), fg(6), None),
+        Some(c @ ('?' | 'k' | 'I')) => (c.into(), fg(3), None),
+        Some(c @ ('!' | 'c' | 'f' | 'd' | 'l' | 'b')) => (c.into(), fg(1), None),
+        Some(c @ ('S' | 'p' | 'u')) => (c.into(), fg(2), None),
+        Some(c @ 'i') => (c.into(), fg(4), None),
+        Some(c @ 'w') => (c.into(), fg(5), None),
+        Some(c) => (clean(&c.to_string()), accent(), None),
+    };
+    let bold = Style { bold: true, ..st };
+    (format!("{glyph} "), bold, text)
+}
+
 fn note_style() -> Style {
     Style {
         dim: true,
@@ -535,27 +632,32 @@ fn text_frag(cs: &[Cell], w: usize) -> Frag {
     }
 }
 
-fn code_frag(code: &str, w: usize) -> Frag {
+/// Code lines, coloured when the language is known. Long lines are split
+/// rather than word-wrapped, since spacing in code is significant. There is no
+/// left padding, so copied code keeps its indentation exactly.
+fn code_frag(code: &str, lang: &str, w: usize) -> Frag {
     let st = Style {
         code: true,
         ..Style::default()
     };
+    let lines = crate::highlight::highlight(code, lang).unwrap_or_else(|| {
+        code.trim_end_matches('\n')
+            .split('\n')
+            .map(|s| cells(s, &st))
+            .collect()
+    });
     let mut f = Frag::default();
-    for s in code.trim_end_matches('\n').split('\n') {
-        // Split rather than word-wrap: spacing in code is significant.
-        let mut rest = cells(s, &st);
+    for mut rest in lines {
         let mut first = true;
         while first || !rest.is_empty() {
             first = false;
             let (mut n, mut used) = (0, 0);
-            while n < rest.len() && (n == 0 || used + rest[n].w + 2 <= w) {
+            while n < rest.len() && (n == 0 || used + rest[n].w <= w) {
                 used += rest[n].w;
                 n += 1;
             }
-            let mut ln = cells(" ", &st);
-            ln.extend(rest.drain(..n));
             f.lines.push(Line {
-                cells: ln,
+                cells: rest.drain(..n).collect(),
                 fill: true,
                 fill_w: w,
                 ..Line::default()
@@ -567,7 +669,7 @@ fn code_frag(code: &str, w: usize) -> Frag {
 
 /// The image destination when an image, possibly inside a link, is all the
 /// paragraph holds apart from whitespace.
-fn standalone(n: Node<'_>) -> Option<String> {
+fn standalone(n: Node<'_>) -> Option<(String, String)> {
     let mut found = None;
     for c in n.children() {
         let mut inner = c;
@@ -577,12 +679,26 @@ fn standalone(n: Node<'_>) -> Option<String> {
             inner = c.first_child().unwrap();
         }
         match &inner.data.borrow().value {
-            NodeValue::Image(l) if found.is_none() => found = Some(l.url.clone()),
+            NodeValue::Image(l) if found.is_none() => found = Some((l.url.clone(), text_of(inner))),
             NodeValue::Text(t) if t.trim().is_empty() => {}
             _ => return None,
         }
     }
     found
+}
+
+/// The plain text inside a node, such as an image's alt text.
+fn text_of(n: Node<'_>) -> String {
+    let mut out = String::new();
+    for d in n.descendants() {
+        match &d.data.borrow().value {
+            NodeValue::Text(t) => out.push_str(t),
+            NodeValue::Code(c) => out.push_str(&c.literal),
+            NodeValue::SoftBreak | NodeValue::LineBreak => out.push(' '),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Only these schemes become OSC 8 hyperlinks.
@@ -593,6 +709,42 @@ pub fn safe_url(u: &str) -> Option<String> {
         .iter()
         .any(|p| lower.starts_with(p))
         .then_some(u)
+}
+
+/// The first source line (0-based) of each top-level block, matching the
+/// `src` index that `Layouter::layout` gives its lines.
+pub fn block_starts(src: &str) -> Vec<usize> {
+    let arena = Arena::new();
+    let doc = parse_document(&arena, src, &options());
+    doc.children()
+        .map(|n| n.data.borrow().sourcepos.start.line.saturating_sub(1))
+        .collect()
+}
+
+/// The Markdown source itself, coloured as Markdown and wrapped to `w`.
+/// Each line's `src` is its 0-based source line.
+pub fn source_frag(src: &str, w: usize) -> Frag {
+    let plain = || {
+        src.trim_end_matches('\n')
+            .split('\n')
+            .map(|l| cells(l, &Style::default()))
+            .collect()
+    };
+    let lines: Vec<Vec<Cell>> = crate::highlight::highlight(src, "markdown").unwrap_or_else(plain);
+    let mut f = Frag::default();
+    for (i, mut cs) in lines.into_iter().enumerate() {
+        for c in &mut cs {
+            c.st.code = false;
+        }
+        for cells in wrap(&cs, w) {
+            f.lines.push(Line {
+                cells,
+                src: i,
+                ..Line::default()
+            });
+        }
+    }
+    f
 }
 
 /// The plain text layout, as printed by --dump.
@@ -640,8 +792,47 @@ mod tests {
             "Intro *it*\n\n- [x] done\n- [ ] todo\n\n3. three\n4. four\n\n> quote\n\n| a | b |\n|--:|---|\n| 1 | 2 |\n",
             40,
         ));
-        let want = "Intro it\n\n☑ done\n☐ todo\n\n3. three\n4. four\n\n│ quote\n\n┌───┬───┐\n│ a │ b │\n├───┼───┤\n│ 1 │ 2 │\n└───┴───┘\n";
+        let want = "Intro it\n\n● done\n○ todo\n\n3. three\n4. four\n\n│ quote\n\n┌───┬───┐\n│ a │ b │\n├───┼───┤\n│ 1 │ 2 │\n└───┴───┘\n";
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn task_states() {
+        let got = dump(&layout(
+            "- [/] half\n- [-] dropped\n- [?] ask\n- [!] urgent\n",
+            40,
+        ));
+        assert_eq!(got, "◐ half\n– dropped\n? ask\n! urgent\n");
+        let f = layout("- [-] dropped\n", 40);
+        assert!(
+            f.lines[0].cells[2..]
+                .iter()
+                .all(|c| c.st.strike && c.st.dim)
+        );
+    }
+
+    #[test]
+    fn source_view() {
+        let src = "# Title\n\nSome *text*.\n\n- a\n- b\n";
+        assert_eq!(block_starts(src), [0, 2, 4]);
+        let f = source_frag(src, 40);
+        assert_eq!(dump(&f), "# Title\n\nSome *text*.\n\n- a\n- b\n");
+        assert_eq!(f.lines[4].src, 4);
+        assert!(f.lines[0].cells.iter().all(|c| !c.st.code));
+    }
+
+    #[test]
+    fn quotes_are_italic() {
+        let f = Layouter {
+            src: "> said `so`\n",
+            hooks: None,
+        }
+        .layout(40);
+        let ln = &f.lines[0];
+        assert_eq!(ln.plain(), "│ said so");
+        assert!(!ln.cells[0].st.italic, "the bar is upright");
+        assert!(ln.cells[2].st.italic);
+        assert!(!ln.cells[7].st.italic, "code is upright");
     }
 
     #[test]
@@ -663,7 +854,7 @@ mod tests {
             fn diagram(&mut self, _: &str, _: usize) -> Result<Frag, String> {
                 Err(String::new())
             }
-            fn picture(&mut self, dest: &str, _: usize) -> Result<Frag, String> {
+            fn picture(&mut self, dest: &str, _: &str, _: usize) -> Result<Frag, String> {
                 self.0.push(dest.into());
                 Ok(Frag {
                     lines: vec![Line::default(); 2],
@@ -687,6 +878,23 @@ mod tests {
             .layout(40);
             assert_eq!(rec.0.len() == 1, want, "{md:?}: {:?}", rec.0);
         }
+    }
+
+    #[test]
+    fn text_under_pictures() {
+        let img = Rc::new(Img {
+            id: 1,
+            sent: Default::default(),
+            render: Box::new(|| image::RgbaImage::new(1, 1)),
+        });
+        let f = Frag::image(2, 6, img, "graph LR\n  A[Start] --> B[Done]\n  B --> C\n");
+        let rows: Vec<String> = f.lines.iter().map(Line::plain).collect();
+        assert_eq!(rows, ["graph", "LR"], "wrapped to the picture's width");
+        assert!(
+            f.lines[1].searchable().contains("B[Done]"),
+            "the rest is still searched"
+        );
+        assert!(f.lines.iter().all(|l| width(&l.cells) <= 6));
     }
 
     #[test]

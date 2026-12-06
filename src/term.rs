@@ -72,6 +72,32 @@ pub enum Event {
     Key(String),
     /// The body of a CSI, OSC or APC reply, with its introducer.
     Reply(String),
+    Mouse(Mouse),
+}
+
+/// An SGR mouse report (mode 1006), with 0-based cell coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mouse {
+    /// The button code: 0 to 2 for buttons, with 32 added for motion and
+    /// 64 and 65 for the wheel; modifier bits are removed.
+    pub button: u16,
+    pub col: usize,
+    pub row: usize,
+    pub release: bool,
+}
+
+/// Parses the body of `CSI < b ; x ; y M` or `m`.
+fn parse_mouse(s: &str) -> Option<Mouse> {
+    let release = s.ends_with('m');
+    let body = s.strip_prefix("[<")?.strip_suffix(['M', 'm'])?;
+    let mut it = body.split(';').map(|v| v.parse::<usize>().ok());
+    let (b, x, y) = (it.next()??, it.next()??, it.next()??);
+    Some(Mouse {
+        button: (b & !0b1_1100) as u16, // drop shift, alt and ctrl
+        col: x.saturating_sub(1),
+        row: y.saturating_sub(1),
+        release,
+    })
 }
 
 fn key(k: &str) -> Option<Event> {
@@ -149,6 +175,9 @@ fn decode(b: &[u8]) -> (Option<Event>, usize) {
             for i in 2..b.len() {
                 if (0x40..=0x7e).contains(&b[i]) {
                     let s = String::from_utf8_lossy(&b[1..=i]).into_owned();
+                    if let Some(m) = parse_mouse(&s) {
+                        return (Some(Event::Mouse(m)), i + 1);
+                    }
                     return match csi_key(&s) {
                         Some(k) => (key(k), i + 1),
                         None => (Some(Event::Reply(s)), i + 1),
@@ -266,6 +295,29 @@ mod tests {
         assert_eq!(parse_color("]12;rgb:0/0/0"), None);
         assert_eq!(parse_cell_size("[6;45;20t"), Some((20, 45)));
         assert!(is_da1("[?62;22c") && !is_da1("[?62;x"));
+    }
+
+    #[test]
+    fn mouse() {
+        let mut d = Decoder::default();
+        let m = |button, col, row, release| {
+            Event::Mouse(Mouse {
+                button,
+                col,
+                row,
+                release,
+            })
+        };
+        assert_eq!(
+            d.feed(b"\x1b[<0;10;5M\x1b[<32;12;6M\x1b[<0;12;6m\x1b[<65;1;1M\x1b[<4;3;3M"),
+            [
+                m(0, 9, 4, false),
+                m(32, 11, 5, false),
+                m(0, 11, 5, true),
+                m(65, 0, 0, false),
+                m(0, 2, 2, false)
+            ]
+        );
     }
 
     #[test]
