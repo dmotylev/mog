@@ -2,6 +2,7 @@
 //! Mermaid diagrams and local images are pictures, the rest is text.
 
 mod config;
+mod highlight;
 mod images;
 mod jobs;
 mod layout;
@@ -218,8 +219,10 @@ fn open_pane(
         // Errors in the new pane would vanish with it, so check here first.
         std::fs::File::open(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         if let Some(f) = font {
-            Heads::new(Some(std::fs::read(f).map_err(|e| format!("font {}: {e}", f.display()))?))
-                .map_err(|e| format!("font: {e}"))?;
+            Heads::new(Some(
+                std::fs::read(f).map_err(|e| format!("font {}: {e}", f.display()))?,
+            ))
+            .map_err(|e| format!("font: {e}"))?;
         }
         let name = file
             .file_name()

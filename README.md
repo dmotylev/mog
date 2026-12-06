@@ -41,7 +41,11 @@ some-command | mog
 | `ctrl-d` `ctrl-u` `d` `u` | Scroll half a page |
 | `ctrl-f` `ctrl-b` `f` `b` `Space` `PgDn` `PgUp` | Scroll a page |
 | `gg` `G` `Home` `End` | Go to the start or end |
-| `/` `n` `N` | Search, next and previous match |
+| `/` `n` `N` | Search, next and previous match; matches are highlighted |
+| Drag with the mouse | Select; letting go copies (OSC 52). The selection scrolls with the text |
+| Mouse wheel | Scroll three lines |
+| `Esc` | Clear the search highlight and the selection |
+| `s` | Switch between the page and its Markdown source |
 | `r` | Reload the file (also automatic when it changes) |
 | `ctrl-l` | Redraw the screen |
 | `?` | Show the keys |
@@ -91,13 +95,25 @@ rex block close "$(mog --pane notes.md)"   # the printed ID closes it later
 
 | Markdown | Rendered as |
 | --- | --- |
-| `#` and `##` headings | Pictures 3 and 2 rows tall, with the real text underneath so copying still works |
+| `#` and `##` headings | Pictures with letters 2.25 and 1.5 times the size of the terminal's text, with the real text underneath so copying still works |
 | ` ```mermaid ` blocks | Pictures rendered by merman, scaled to fit the pane |
 | An image alone in a paragraph | Picture from a local PNG, JPEG, GIF, WebP, BMP or TIFF file |
 | Images inside text, remote images, SVG | `[image: alt]` text; nothing is fetched from the network |
+| Fenced code with a language | Text in syntax colours from the terminal's palette, for the languages [bat](https://github.com/sharkdp/bat) knows |
 | Everything else | Styled text: emphasis, code, links, lists, tasks, quotes, tables |
 
 Headings fall back to text when the font lacks a glyph, for example CJK.
+
+Pictures keep text underneath: a heading's words, a diagram's Mermaid source,
+an image's alt text. Search finds it, and selecting across a picture copies
+it; a diagram copies as its full source. mog makes its own selection, so hold
+your terminal's modifier key, usually `⌥` on macOS or `Shift`, while dragging
+to get the terminal's selection instead.
+Text uses the whole width, with no margins, so copied lines have no added indent.
+
+Pictures follow the terminal's colours. When the terminal switches between
+dark and light (mode 2031), mog asks for the new colours and redraws. It
+also asks every 2 seconds, since a new theme of the same kind sends no notice.
 
 ## Probe your terminal
 

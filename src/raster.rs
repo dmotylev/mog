@@ -67,14 +67,36 @@ pub struct Heads {
 #[derive(Clone, Debug)]
 pub struct HeadLayout {
     pub lines: Vec<String>,
-    /// Terminal rows per line of heading.
+    /// Terminal rows the whole heading takes.
     pub rows: usize,
     pub cols: usize,
     size: f32,
+    /// Pixel height of one line of heading.
+    line_h: f32,
+    /// Pixels above the first line, to centre the lines in `rows`.
+    top: f32,
 }
 
-pub fn head_rows(level: u8) -> usize {
-    if level == 1 { 3 } else { 2 }
+impl HeadLayout {
+    /// The row each line of the heading starts in, for the text under it.
+    pub fn line_rows(&self, ch: usize) -> Vec<usize> {
+        (0..self.lines.len())
+            .map(|i| ((self.top + i as f32 * self.line_h) / ch as f32).round() as usize)
+            .map(|r| r.min(self.rows - 1))
+            .collect()
+    }
+}
+
+/// Heading size relative to the terminal's text: H2 is 1.5 times it and H1
+/// 1.5 times H2, so each step is as distinct as H2 is from H3 (plain text).
+pub fn head_scale(level: u8) -> f32 {
+    if level == 1 { 2.25 } else { 1.5 }
+}
+
+/// The terminal font's em in pixels, from its cell width: monospaced
+/// fonts advance about 0.6 em.
+fn text_em(cw: usize) -> f32 {
+    cw as f32 / 0.6
 }
 
 impl Heads {
@@ -90,10 +112,11 @@ impl Heads {
     }
 
     fn scale(&self, size: f32) -> PxScale {
-        // Sizes are in em, like CSS; ab_glyph scales by ascent - descent.
-        self.font
-            .pt_to_px_scale(size)
-            .unwrap_or(PxScale::from(size))
+        // `size` is pixels per em. ab_glyph scales by ascent - descent, and
+        // its pt_to_px_scale also multiplies by 96/72, which would draw every
+        // heading a third too big.
+        let em = self.font.units_per_em().unwrap_or(1.0);
+        PxScale::from(size * self.font.height_unscaled() / em)
     }
 
     fn measure(&self, s: &str, size: f32) -> f32 {
@@ -118,8 +141,9 @@ impl Heads {
         if s.is_empty() || w < 20 || cw < 1 || ch < 1 || !self.covers(&s) {
             return None;
         }
-        let rows = head_rows(level);
-        let size = (rows * ch * 68 / 100) as f32;
+        let size = (text_em(cw) * head_scale(level)).round();
+        // Lines at 1.2 em, at least a row apart so each has its own text row.
+        let line_h = (size * 1.2).max(ch as f32);
         let px = |s: &str| self.measure(s, size).ceil() as usize + cw / 2;
         let max = w * cw;
         let mut lines = Vec::new();
@@ -153,25 +177,25 @@ impl Heads {
         if cols > w || lines.len() > 8 {
             return None;
         }
+        let height = line_h * lines.len() as f32;
+        let rows = (height / ch as f32).ceil() as usize;
         Some(HeadLayout {
+            top: (rows as f32 * ch as f32 - height) / 2.0,
             lines,
             rows,
             cols,
             size,
+            line_h,
         })
     }
 
     pub fn draw(&self, p: &HeadLayout, cw: usize, ch: usize, fg: Rgb, bg: Rgb) -> RgbaImage {
-        let line_h = (p.rows * ch) as f32;
-        let mut im = solid(
-            (p.cols * cw) as u32,
-            (p.rows * ch * p.lines.len()) as u32,
-            bg,
-        );
+        let line_h = p.line_h;
+        let mut im = solid((p.cols * cw) as u32, (p.rows * ch) as u32, bg);
         let f = self.font.as_scaled(self.scale(p.size));
         let pad = (line_h - (f.ascent() - f.descent())) / 2.0;
         for (i, ln) in p.lines.iter().enumerate() {
-            let base = i as f32 * line_h + pad + f.ascent();
+            let base = p.top + i as f32 * line_h + pad + f.ascent();
             let mut x = 0.0;
             let mut prev = None;
             for c in ln.chars() {
@@ -266,9 +290,14 @@ mod tests {
                     let im = h.draw(&p, cw, ch, [255; 3], [0; 3]);
                     assert_eq!(
                         (im.width() as usize, im.height() as usize),
-                        (p.cols * cw, p.rows * p.lines.len() * ch)
+                        (p.cols * cw, p.rows * ch)
                     );
                     assert!(im.pixels().all(|p| p.0[3] == 255));
+                    let mut bottom = im.rows().next_back().unwrap();
+                    assert!(
+                        bottom.all(|px| px.0 == [0, 0, 0, 255]),
+                        "glyphs reach the bottom edge, so they are clipped"
+                    );
                 }
             }
         }

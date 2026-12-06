@@ -39,11 +39,14 @@ pub fn valid_theme(s: &str) -> Result<(), String> {
 impl Theme {
     /// The Mermaid site configuration for this theme.
     pub fn config(&self) -> Value {
-        match self.name.as_str() {
+        let mut c = match self.name.as_str() {
             "term" if self.fg_ok => term_config(self.fg, self.bg),
             "term" | "auto" => json!({"theme": if dark(self.bg) { "dark" } else { "default" }}),
             name => json!({"theme": name}),
-        }
+        };
+        // Mermaid's soft shadows look smudged at terminal sizes.
+        c["themeVariables"]["dropShadow"] = json!("none");
+        c
     }
 
     /// Identifies the rendered output, so it changes with the colours only
@@ -152,7 +155,12 @@ mod tests {
         ] {
             let c = t.config();
             assert_eq!(c["theme"], want, "{t:?}");
-            assert_eq!(c.get("themeVariables").is_some(), vars, "{t:?}");
+            assert_eq!(
+                c["themeVariables"].get("primaryColor").is_some(),
+                vars,
+                "{t:?}"
+            );
+            assert_eq!(c["themeVariables"]["dropShadow"], "none");
         }
         assert_eq!(
             theme("forest", FG, BG, true).key(),
