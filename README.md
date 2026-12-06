@@ -21,7 +21,21 @@ Node.js or browser is needed. It measures text with your system fonts.
 
 ## Install
 
-Requires Rust 1.95 or later.
+With [Homebrew](https://brew.sh), on macOS or Linux:
+
+```sh
+brew install dmotylev/tap/mog
+```
+
+Or download a binary for macOS or Linux (Apple silicon, Intel, x86-64 or arm64)
+from [Releases](https://github.com/dmotylev/mog/releases), and put `mog`
+somewhere on your `PATH`. Each archive has a build provenance attestation:
+
+```sh
+gh attestation verify mog-*.tar.gz --repo dmotylev/mog
+```
+
+Or build it with Rust 1.95 or later:
 
 ```sh
 cargo install --git https://github.com/dmotylev/mog
@@ -135,6 +149,12 @@ cargo test
 cargo run --release -- sample.md
 MERMAID_OUT=diagram.png cargo test renders   # save the test diagram
 ```
+
+CI runs formatting, clippy and tests on macOS and Linux. To release, bump
+`version` in `Cargo.toml`, merge, then push a matching tag such as `v0.2.0`;
+the release workflow builds the binaries, publishes them, and updates the
+Homebrew formula in [dmotylev/homebrew-tap](https://github.com/dmotylev/homebrew-tap)
+(this needs the `TAP_TOKEN` secret).
 
 ## License
 
