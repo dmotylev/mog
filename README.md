@@ -118,7 +118,7 @@ gh skill install dmotylev/mog mog
 ```
 
 Or point an agent at `mog --skill`, which prints the same skill. Opening a pane needs
-Rex; in other terminals the skill has the agent give you a `mog` command to
+Rex; elsewhere mog's error tells the agent to give you a `mog` command to
 run instead.
 
 ## What is drawn how

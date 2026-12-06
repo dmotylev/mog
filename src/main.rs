@@ -122,7 +122,11 @@ fn run(cli: Cli) -> Result<(), String> {
             return open_pane(&cli, stdin, pane, &theme, font.as_deref(), images);
         }
         if cli.pane.is_some() {
-            return Err("--pane only works inside Rex".into());
+            return Err(
+                "--pane only works inside Rex; run `mog FILE` in a terminal instead, \
+                 or `mog --dump COLS FILE` for plain text"
+                    .into(),
+            );
         }
     }
 
@@ -189,7 +193,9 @@ fn run(cli: Cli) -> Result<(), String> {
             .unwrap_or_else(|e| e.into_inner())
             .send(Msg::Jobs);
     });
-    let tty = Tty::open()?;
+    let tty = Tty::open().map_err(|e| {
+        format!("{e}; mog needs a terminal (inside Rex, use --pane; or --dump COLS for plain text)")
+    })?;
     let gfx = Gfx::new(heads, jobs, dir, theme, images);
     let mut pager = Pager::new(load, src, gfx);
     if let Some(p) = cli.file.as_ref().filter(|_| !stdin && !cli.delete_file) {
