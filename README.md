@@ -107,6 +107,20 @@ generate-report | mog --pane         # show generated Markdown
 rex block close "$(mog --pane notes.md)"   # the printed ID closes it later
 ```
 
+### Teach your agent
+
+mog ships an [agent skill](skills/mog/SKILL.md) that tells coding agents when
+and how to show documents with it. Install it for Claude Code, Codex, Cursor
+and other agents with the GitHub CLI:
+
+```sh
+gh skill install dmotylev/mog mog
+```
+
+Or point an agent at `mog --skill`, which prints the same skill. Opening a pane needs
+Rex; in other terminals the skill has the agent give you a `mog` command to
+run instead.
+
 ## What is drawn how
 
 | Markdown | Rendered as |

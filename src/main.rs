@@ -60,6 +60,10 @@ struct Cli {
     #[arg(long, value_name = "COLS")]
     dump: Option<usize>,
 
+    /// Print the agent skill that explains how to use mog, and exit
+    #[arg(long)]
+    skill: bool,
+
     /// Delete FILE when mog quits; used for piped input shown in a pane
     #[arg(long, hide = true)]
     delete_file: bool,
@@ -87,7 +91,14 @@ fn main() -> ExitCode {
     }
 }
 
+/// The agent skill, also published from skills/mog for `gh skill install`.
+const SKILL: &str = include_str!("../skills/mog/SKILL.md");
+
 fn run(cli: Cli) -> Result<(), String> {
+    if cli.skill {
+        print!("{SKILL}");
+        return Ok(());
+    }
     let cfg = config::load(cli.config.as_deref())?;
     let theme = cli
         .theme
