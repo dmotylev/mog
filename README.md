@@ -11,8 +11,10 @@ everything else stays ordinary text you can select, copy and search.
 
 ## Status
 
-An experiment. It has only been tried in [Rex](https://www.superlogical.com/rex)
-on macOS. Other terminals with Kitty graphics may work but are untested.
+An experiment. Tested in [Rex](https://www.superlogical.com/rex) and
+[Ghostty](https://ghostty.org) 1.4 on macOS. Other terminals with Kitty
+graphics, such as kitty and WezTerm, may work but are untested; run
+`kitty_probe.py` (see below) to check yours.
 Without graphics support, or with `--no-images`, it falls back to styled text.
 
 Mermaid diagrams are rendered in-process by
