@@ -75,3 +75,72 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/*
           --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
           --title "mog $GITHUB_REF_NAME"
+
+  homebrew:
+    # Writes Formula/mog.rb in dmotylev/homebrew-tap. Needs the TAP_TOKEN
+    # secret: a fine-grained token with contents write on that repository.
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write the formula
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::TAP_TOKEN is not set; the Homebrew formula was not updated"
+            exit 0
+          fi
+          tag=$GITHUB_REF_NAME
+          version=${tag#v}
+          GH_TOKEN=${{ github.token }} gh release download "$tag" --repo "$REPO" --pattern SHA256SUMS
+          sum() { awk -v f="mog-$tag-$1.tar.gz" '$2 == f { print $1 }' SHA256SUMS; }
+          url="https://github.com/$REPO/releases/download/$tag/mog-$tag"
+          cat > mog.rb <<RUBY
+          class Mog < Formula
+            desc "Markdown pager that draws headings and Mermaid diagrams as pictures"
+            homepage "https://github.com/$REPO"
+            version "$version"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "$url-aarch64-apple-darwin.tar.gz"
+                sha256 "$(sum aarch64-apple-darwin)"
+              end
+              on_intel do
+                url "$url-x86_64-apple-darwin.tar.gz"
+                sha256 "$(sum x86_64-apple-darwin)"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "$url-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "$(sum aarch64-unknown-linux-gnu)"
+              end
+              on_intel do
+                url "$url-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "$(sum x86_64-unknown-linux-gnu)"
+              end
+            end
+
+            def install
+              bin.install "mog"
+            end
+
+            test do
+              (testpath/"t.md").write "# Hello\\n\\nfrom mog\\n"
+              assert_match "from mog", shell_output("#{bin}/mog --dump 40 t.md")
+            end
+          end
+          RUBY
+          if grep -q 'sha256 ""' mog.rb; then
+            echo "::error::a checksum is missing from SHA256SUMS"
+            exit 1
+          fi
+          path=Formula/mog.rb
+          sha=$(gh api "repos/dmotylev/homebrew-tap/contents/$path" --jq .sha 2>/dev/null || true)
+          gh api -X PUT "repos/dmotylev/homebrew-tap/contents/$path" \
+            -f message="mog $version" -f content="$(base64 -w0 mog.rb)" \
+            ${sha:+-f sha="$sha"} --jq .commit.html_url
