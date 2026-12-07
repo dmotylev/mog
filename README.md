@@ -1,5 +1,10 @@
 # mog
 
+[![CI](https://github.com/dmotylev/mog/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dmotylev/mog/actions/workflows/ci.yml)
+[![Release](https://github.com/dmotylev/mog/actions/workflows/release.yml/badge.svg)](https://github.com/dmotylev/mog/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/dmotylev/mog)](https://github.com/dmotylev/mog/releases/latest)
+[![License: MIT](https://img.shields.io/github/license/dmotylev/mog)](LICENSE)
+
 A mongrel Markdown pager for the terminal. Large headings, Mermaid diagrams
 and local images are drawn as pictures with the
 [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/);
