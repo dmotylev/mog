@@ -26,6 +26,9 @@ pub struct Style {
     /// Kept in the terminal for copying but not drawn (SGR 8), as text
     /// under a transparent picture is.
     pub hidden: bool,
+    /// A border, such as a table rule or a quote bar: drawn in a colour
+    /// between the text and the background.
+    pub line: bool,
     /// A terminal palette colour, 0 to 255.
     pub fg: Option<u8>,
     pub link: Option<Rc<str>>,
@@ -338,7 +341,7 @@ impl Layouter<'_> {
                 let bar = cells(
                     "│ ",
                     &Style {
-                        dim: true,
+                        line: true,
                         ..Style::default()
                     },
                 );
@@ -354,7 +357,7 @@ impl Layouter<'_> {
                 &cells(
                     &"─".repeat(w),
                     &Style {
-                        dim: true,
+                        line: true,
                         ..Style::default()
                     },
                 ),
@@ -510,7 +513,15 @@ impl Layouter<'_> {
                 ws[i] = ws[i].max(width(c));
             }
         }
-        let mut total = 3 * n + 1 + ws.iter().sum::<usize>();
+        // Spaces on each side of a column separator, and at the outer edges,
+        // where the rules reach past the text.
+        let pad = |i: usize| {
+            (
+                if i == 0 { EDGE } else { PAD },
+                if i + 1 == n { EDGE } else { PAD },
+            )
+        };
+        let mut total = (2 * PAD + 1) * n.saturating_sub(1) + 2 * EDGE + ws.iter().sum::<usize>();
         while total > w {
             // Shrink the widest column.
             let k = (0..n).fold(0, |k, i| if ws[i] > ws[k] { i } else { k });
@@ -521,25 +532,30 @@ impl Layouter<'_> {
             total -= 1;
         }
         let dim = Style {
-            dim: true,
+            line: true,
             ..Style::default()
         };
-        let rule = |a: &str, b: &str, c: &str| {
-            let parts: Vec<String> = ws.iter().map(|x| "─".repeat(x + 2)).collect();
+        let rule = |line: &str, cross: &str| {
+            let parts: Vec<String> = (0..n)
+                .map(|i| {
+                    let (l, r) = pad(i);
+                    line.repeat(ws[i] + l + r)
+                })
+                .collect();
             Line {
-                cells: cells(&format!("{a}{}{c}", parts.join(b)), &dim),
+                cells: cells(&parts.join(cross), &dim),
                 ..Line::default()
             }
         };
         let mut f = Frag::default();
-        f.lines.push(rule("┌", "┬", "┐"));
+        f.lines.push(rule("─", "┬"));
         for (ri, row) in rows.iter().enumerate() {
             let cols: Vec<Vec<Vec<Cell>>> = (0..n)
                 .map(|i| row.get(i).map(|c| wrap(c, ws[i])).unwrap_or_default())
                 .collect();
             let h = cols.iter().map(Vec::len).max().unwrap_or(0).max(1);
             for y in 0..h {
-                let mut ln = cells("│", &dim);
+                let mut ln = Vec::new();
                 for (i, col) in cols.iter().enumerate() {
                     let c = col.get(y).map(Vec::as_slice).unwrap_or_default();
                     let gap = ws[i].saturating_sub(width(c));
@@ -548,10 +564,15 @@ impl Layouter<'_> {
                         TableAlignment::Center => gap / 2,
                         _ => 0,
                     };
-                    ln.extend(cells(&" ".repeat(left + 1), &Style::default()));
+                    let (l, r) = pad(i);
+                    if i > 0 {
+                        ln.extend(cells("│", &dim));
+                    }
+                    ln.extend(cells(&" ".repeat(left + l), &Style::default()));
                     ln.extend_from_slice(c);
-                    ln.extend(cells(&" ".repeat(gap - left + 1), &Style::default()));
-                    ln.extend(cells("│", &dim));
+                    if i + 1 < n {
+                        ln.extend(cells(&" ".repeat(gap - left + r), &Style::default()));
+                    }
                 }
                 f.lines.push(Line {
                     cells: ln,
@@ -559,13 +580,19 @@ impl Layouter<'_> {
                 });
             }
             if ri == 0 {
-                f.lines.push(rule("├", "┼", "┤"));
+                // The header's rule is heavy.
+                f.lines.push(rule("━", "┿"));
             }
         }
-        f.lines.push(rule("└", "┴", "┘"));
+        f.lines.push(rule("─", "┴"));
         f
     }
 }
+
+/// Spaces between a table column and a separator.
+const PAD: usize = 2;
+/// Spaces at a table's outer edges, under the ends of its rules.
+const EDGE: usize = 1;
 
 fn accent() -> Style {
     Style {
@@ -795,7 +822,7 @@ mod tests {
             "Intro *it*\n\n- [x] done\n- [ ] todo\n\n3. three\n4. four\n\n> quote\n\n| a | b |\n|--:|---|\n| 1 | 2 |\n",
             40,
         ));
-        let want = "Intro it\n\n● done\n○ todo\n\n3. three\n4. four\n\n│ quote\n\n┌───┬───┐\n│ a │ b │\n├───┼───┤\n│ 1 │ 2 │\n└───┴───┘\n";
+        let want = "Intro it\n\n● done\n○ todo\n\n3. three\n4. four\n\n│ quote\n\n────┬────\n a  │  b\n━━━━┿━━━━\n 1  │  2\n────┴────\n";
         assert_eq!(got, want);
     }
 

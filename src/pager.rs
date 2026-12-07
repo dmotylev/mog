@@ -36,6 +36,9 @@ const POLL: Duration = Duration::from_millis(500);
 /// How often to ask for the colours again. Mode 2031 reports only switches
 /// between dark and light, not a new theme of the same kind.
 const COLOR_CHECK: Duration = Duration::from_secs(2);
+/// How far borders go from the background towards the text colour, in
+/// percent.
+const LINE_MIX: u32 = 30;
 /// Palette colour of inline code: yellow.
 const INLINE_CODE: u8 = 3;
 /// Rows above the first file in the file list.
@@ -1404,6 +1407,7 @@ impl Pager {
             (to.strike, ";9"),
             (to.mark, ";7"),
             (to.hidden, ";8"),
+            (to.line && !(self.gfx.fg_ok && self.gfx.bg_ok), ";2"),
             (to.found == 1, ";30;43"),
             (to.found == 2, ";1;97;41"),
             (to.accent, ";36"),
@@ -1411,6 +1415,11 @@ impl Pager {
             if on {
                 b.extend_from_slice(code.as_bytes());
             }
+        }
+        if to.line && self.gfx.fg_ok && self.gfx.bg_ok {
+            let (f, g) = (self.gfx.fg, self.gfx.bg);
+            let m = |k: usize| (g[k] as u32 * (100 - LINE_MIX) + f[k] as u32 * LINE_MIX + 50) / 100;
+            let _ = write!(b, ";38;2;{};{};{}", m(0), m(1), m(2));
         }
         if let Some(i) = to.fg {
             let _ = match i {
