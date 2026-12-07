@@ -1,7 +1,7 @@
 ---
 name: mog
 license: MIT
-description: Show the user a Markdown document, plan, report or Mermaid diagram in a terminal pane beside you with mog, instead of pasting it into the chat. Use when the user asks to see, show, open, preview or read a Markdown file or diagram, or when a long answer would read better as a document. Only for agents that know they run in a terminal session (a CLI or TUI agent); not for web or desktop chats.
+description: Show the user a Markdown file, document, plan, report or Mermaid diagram in a terminal pane beside you with mog, instead of pasting it into the chat. Use when the user asks to see, show, open, preview or read a Markdown file or diagram, or when a long answer would read better as a document. For showing files, use this instead of the rex skill. Only for agents that know they run in a terminal session (a CLI or TUI agent); not for web or desktop chats.
 ---
 
 # Showing documents with mog
@@ -14,8 +14,12 @@ mog --pane path/to/doc.md        # opens a pane on the right, prints its block I
 ```
 
 - It returns at once. Tell the user it is open; `q` closes it, `?` lists keys.
-- If it fails, the error says what to do instead. Outside Rex, give the user
-  `mog path/to/doc.md` to run in their own terminal.
+- You do not need a session or pane ID; mog finds them. Do not ask the user
+  for one.
+- If it fails, the error says what to do instead. "Cannot reach the Rex
+  server" means a sandbox blocks it: rerun the same command with escalated
+  permissions. Outside Rex, give the user `mog path/to/doc.md` to run in
+  their own terminal.
 
 ## Options
 
