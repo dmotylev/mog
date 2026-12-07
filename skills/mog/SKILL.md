@@ -22,8 +22,10 @@ mog --pane path/to/doc.md        # opens a pane on the right, prints its block I
   permissions. Outside Rex, give the user `mog path/to/doc.md` to run in
   their own terminal.
 - Each time the user asks to see a file, run mog again, even if you opened it
-  before: they may have closed the pane, and you cannot tell. If it is still
-  open, mog focuses that pane instead of opening another.
+  before: they may have closed the pane, and you cannot tell.
+- Showing another file adds it to the mog pane already open, instead of a
+  new pane: one pane holds them all. The user switches with Tab (a list) or
+  `[` `]`. Say so when you show a second file.
 
 ## Options
 
@@ -32,8 +34,10 @@ mog --pane path/to/doc.md        # opens a pane on the right, prints its block I
   not open a new pane per change.
 - Generated Markdown: write it to a file and show the file, or pipe it:
   `some-command | mog --pane`.
-- To close it later, use the printed ID: `rex block close "$id"`. Never close
-  your own pane (`$REX_BLOCK`).
+- `mog --close path/to/doc.md` closes one file and leaves the others open.
+  `rex block close "$id"`, with the printed ID, closes the pane and all its
+  files. Never close your own pane (`$REX_BLOCK`).
+- `--new` opens a separate pane, only when the user asks for one.
 - `mog --dump 100 FILE` prints the plain text layout, if you need to read it.
 
 ## What renders well

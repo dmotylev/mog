@@ -16,6 +16,9 @@ pub struct Config {
     pub images: Option<bool>,
     /// Open in a new Rex pane: right, left, above, below, tab or off.
     pub pane: Option<crate::Pane>,
+    /// Show files in a mog pane already open in the Rex tab, instead of a
+    /// new pane each; true unless set.
+    pub reuse: Option<bool>,
 }
 
 pub fn default_path() -> Option<PathBuf> {
