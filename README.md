@@ -7,7 +7,7 @@ everything else stays ordinary text you can select, copy and search.
 
 > *mog* (n.): a cat, especially one that does not have a pedigree.
 
-![mog showing sample.md in Rex: picture headings, a Mermaid diagram, styled text, a table and an image](docs/screenshot.png)
+![mog showing sample.md in Rex, half in a dark theme and half in a light one: picture headings, a Mermaid diagram, styled text, a table and an image](docs/screenshot.png)
 
 ## Status
 
@@ -153,6 +153,9 @@ it; a diagram copies as its full source. mog makes its own selection, so hold
 your terminal's modifier key, usually `⌥` on macOS or `Shift`, while dragging
 to get the terminal's selection instead.
 Text uses the whole width, with no margins, so copied lines have no added indent.
+Pictures have transparent backgrounds, so they sit on the terminal's own
+background, including a translucent one such as Rex's Glass style; the text
+under them is hidden.
 
 Pictures follow the terminal's colours. When the terminal switches between
 dark and light (mode 2031), mog asks for the new colours and redraws. It
