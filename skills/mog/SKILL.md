@@ -1,13 +1,14 @@
 ---
 name: mog
 license: MIT
-description: Show the user a Markdown file, document, plan, report or Mermaid diagram in a terminal pane beside you with mog, instead of pasting it into the chat. Use when the user asks to see, show, open, preview or read a Markdown file or diagram, or when a long answer would read better as a document. For showing files, use this instead of the rex skill. Only for agents that know they run in a terminal session (a CLI or TUI agent); not for web or desktop chats.
+description: Show the user a Markdown file, document, plan, report or Mermaid diagram in a Rex terminal pane beside you with mog, instead of pasting it into the chat. Use when the user asks to see, show, open, preview or read a Markdown file or diagram, or when a long answer would read better as a document. To show or preview a file in Rex, use this, not the rex skill; mog needs no session or pane lookup. Only for agents that know they run in a terminal session (a CLI or TUI agent); not for web or desktop chats.
 ---
 
 # Showing documents with mog
 
 Use this only when you know you run in a terminal. Then run mog straight
-away; do not check the terminal or Rex first, mog does that itself.
+away; do not load the rex skill, list sessions or check the terminal first,
+mog does that itself.
 
 ```sh
 mog --pane path/to/doc.md        # opens a pane on the right, prints its block ID
@@ -20,6 +21,9 @@ mog --pane path/to/doc.md        # opens a pane on the right, prints its block I
   server" means a sandbox blocks it: rerun the same command with escalated
   permissions. Outside Rex, give the user `mog path/to/doc.md` to run in
   their own terminal.
+- Each time the user asks to see a file, run mog again, even if you opened it
+  before: they may have closed the pane, and you cannot tell. A new pane is
+  cheap.
 
 ## Options
 
