@@ -67,6 +67,7 @@ some-command | mog
 | Mouse wheel | Scroll three lines |
 | `Esc` | Clear the search highlight and the selection |
 | `s` | Switch between the page and its Markdown source |
+| `c` | Centre pictures and diagrams, or align them left |
 | `r` | Reload the file (also automatic when it changes) |
 | `Tab` | List the open files: `j` `k` `gg` `G` move, `Enter` or a click shows one, `x` closes it, `o` moves it out, `Esc` goes back |
 | `[` `]` | Previous and next file |
@@ -100,6 +101,7 @@ font = "~/Library/Fonts/Inter-Bold.ttf"   # relative paths start at this file
 images = true
 pane = "right"   # always open in a Rex pane; ignored outside Rex
 reuse = true     # show files in the mog pane already open in the Rex tab
+centre = true    # centre pictures and diagrams; c toggles it
 ```
 
 ### In a Rex pane, for people and agents

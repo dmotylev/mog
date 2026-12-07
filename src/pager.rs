@@ -56,6 +56,7 @@ const HELP: &[(&str, &str)] = &[
     ("drag", "select; letting go copies"),
     ("Esc", "clear the search highlight and selection"),
     ("s", "switch between the page and its Markdown source"),
+    ("c", "centre pictures, or align them left"),
     ("r", "reload the file"),
     ("ctrl-l", "redraw the screen"),
     ("Tab", "list open files"),
@@ -86,6 +87,7 @@ struct Fit {
     cell: (usize, usize),
     colors: (Rgb, Rgb, bool, bool),
     pictures: bool,
+    centre: bool,
     source: bool,
     jobs: u64,
 }
@@ -160,6 +162,8 @@ pub struct Gfx {
     pub dir: PathBuf,
     pub theme: String,
     pub images: bool,
+    /// Centre pictures and diagrams; `c` toggles it.
+    pub centre: bool,
 
     cw: usize,
     ch: usize,
@@ -182,6 +186,7 @@ impl Gfx {
             dir,
             theme,
             images,
+            centre: true,
             cw: 0,
             ch: 0,
             reply_cell: None,
@@ -237,7 +242,7 @@ impl Gfx {
         }
     }
 
-    /// Fits decoded pixels into the pane as one picture.
+    /// Fits decoded pixels into the pane as one picture, centred if set.
     fn picture_frag(
         &mut self,
         key: &str,
@@ -252,7 +257,8 @@ impl Gfx {
         let im = self.image(key, move || {
             scaled(&px, dw, dh, (cols * cw) as u32, (rows * ch) as u32)
         });
-        Frag::image(rows, cols, im, text)
+        let f = Frag::image(rows, cols, im, text);
+        if self.centre { f.centred(cols, w) } else { f }
     }
 }
 
@@ -854,6 +860,7 @@ impl Pager {
             cell: (g.cw, g.ch),
             colors: (g.fg, g.bg, g.fg_ok, g.bg_ok),
             pictures: g.on(),
+            centre: g.centre,
             source: self.source,
             jobs: self.jobs_done,
         }
@@ -1785,6 +1792,12 @@ impl Pager {
             "ctrl-l" => self.clear(b),
             "r" => self.reload(b),
             "s" => self.toggle_source(b),
+            "c" => {
+                self.gfx.centre = !self.gfx.centre;
+                self.relayout(b);
+                self.drawn_top = None;
+                self.clear(b);
+            }
             "tab" => {
                 self.list = Some(self.cur);
                 self.sel = None;
