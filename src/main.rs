@@ -258,6 +258,31 @@ fn open_pane(
     Ok(())
 }
 
+fn rex(args: &[OsString]) -> Result<std::process::Output, String> {
+    Command::new("rex")
+        .args(args)
+        .output()
+        .map_err(|e| format!("rex: {e}"))
+}
+
+fn stale_block(err: &str) -> bool {
+    err.contains("block target") && err.contains("not found")
+}
+
+/// rex's first error line, with advice when a sandbox keeps it from the
+/// Rex server.
+fn rex_error(err: &str) -> String {
+    let first = err.lines().next().unwrap_or("failed");
+    let lower = err.to_lowercase();
+    if lower.contains("operation not permitted") || lower.contains("permission denied") {
+        return format!(
+            "cannot reach the Rex server; a sandbox is probably blocking it. \
+             Rerun mog outside the sandbox (with escalated permissions). rex said: {first}"
+        );
+    }
+    format!("rex: {first}")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_pane(
     cli: &Cli,
@@ -313,13 +338,18 @@ fn spawn_pane(
     }
     args.extend(["--".into(), file.as_os_str().into()]);
 
-    let out = Command::new("rex")
-        .args(&args)
-        .output()
-        .map_err(|e| format!("rex: {e}"))?;
+    let mut out = rex(&args)?;
+    // REX_BLOCK can name a pane that is gone, for example in an agent session
+    // started in a pane that was later closed. Split beside the focused pane.
+    if !out.status.success()
+        && stale_block(&String::from_utf8_lossy(&out.stderr))
+        && let Some(i) = args.iter().position(|a| a == "--block")
+    {
+        args.drain(i..i + 2);
+        out = rex(&args)?;
+    }
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("rex: {}", err.lines().next().unwrap_or("failed")));
+        return Err(rex_error(&String::from_utf8_lossy(&out.stderr)));
     }
     let created: serde_json::Value =
         serde_json::from_slice(&out.stdout).map_err(|e| format!("rex: {e}"))?;
@@ -327,4 +357,18 @@ fn spawn_pane(
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| "rex: no block ID in its reply".into())
+}
+
+#[cfg(test)]
+mod rex_tests {
+    use super::*;
+
+    #[test]
+    fn rex_errors() {
+        assert!(stale_block("Error: block target \"block:01\" not found"));
+        assert!(!stale_block("Error: session not found"));
+        let sandbox = "Error: REX_SERVER: connecting to Rex server unix://x: dial unix x: connect: operation not permitted";
+        assert!(rex_error(sandbox).starts_with("cannot reach the Rex server; a sandbox"));
+        assert_eq!(rex_error("Error: nope\nmore"), "rex: Error: nope");
+    }
 }
