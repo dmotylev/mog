@@ -23,6 +23,9 @@ pub struct Style {
     pub mark: bool,
     /// A search match: 1 for any, 2 for the current one.
     pub found: u8,
+    /// Kept in the terminal for copying but not drawn (SGR 8), as text
+    /// under a transparent picture is.
+    pub hidden: bool,
     /// A terminal palette colour, 0 to 255.
     pub fg: Option<u8>,
     pub link: Option<Rc<str>>,

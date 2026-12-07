@@ -106,7 +106,10 @@ pub fn render(src: &str, theme: &Theme) -> Result<RgbaImage, String> {
             svg: Default::default(),
             options: RasterOptions::default()
                 .with_scale(MERMAID_SCALE)
-                .with_matte(hex(theme.bg)),
+                // Unpainted, so the terminal's background shows through:
+                // a translucent window (Rex's Glass style) is not the
+                // colour it reports.
+                .with_matte("transparent"),
         },
     );
     let out = renderer
@@ -180,9 +183,9 @@ mod tests {
         let (dw, dh, cols, rows) = fit(img.width(), img.height(), MERMAID_SCALE, 60, 20, 45);
         assert!(cols <= 60 && dw as usize <= cols * 20 && dh as usize <= rows * 45);
         assert_eq!(
-            img.get_pixel(0, 0).0,
-            [BG[0], BG[1], BG[2], 255],
-            "background is the terminal's"
+            img.get_pixel(0, 0).0[3],
+            0,
+            "the terminal's own background shows around the diagram"
         );
         if let Ok(out) = std::env::var("MERMAID_OUT") {
             img.save(out).unwrap();

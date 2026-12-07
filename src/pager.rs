@@ -247,7 +247,7 @@ impl Gfx {
         let (dw, dh, cols, rows) = fit(px.width(), px.height(), scale, w, cw, ch);
         let key = format!("{key}\n{w} {cw} {ch} {}", hex(bg));
         let im = self.image(key, move || {
-            scaled(&px, dw, dh, (cols * cw) as u32, (rows * ch) as u32, bg)
+            scaled(&px, dw, dh, (cols * cw) as u32, (rows * ch) as u32)
         });
         Frag::image(rows, cols, im, text)
     }
@@ -265,7 +265,7 @@ impl Hooks for Gfx {
         let key = format!("h{level} {w} {cw} {ch} {} {} {text}", hex(fg), hex(bg));
         let heads = Rc::clone(&self.heads);
         let p = plan.clone();
-        let im = self.image(key, move || heads.draw(&p, cw, ch, fg, bg));
+        let im = self.image(key, move || heads.draw(&p, cw, ch, fg));
         let mut f = Frag::default();
         for _ in 0..plan.rows {
             f.blank();
@@ -1077,6 +1077,16 @@ impl Pager {
             }
             let line = &self.doc.lines[i];
             let mut shown = Cow::Borrowed(line);
+            if self.in_picture(i) {
+                // Pictures are transparent, so the text under them is hidden;
+                // the selection tint and the search status stand in for it.
+                let mut l = line.clone();
+                for c in &mut l.cells {
+                    c.st.hidden = true;
+                }
+                self.write_line(b, &l, self.cols);
+                continue;
+            }
             if self.hl {
                 let current = self.matched.filter(|m| m.0 == i).map(|m| m.1);
                 shown = Cow::Owned(highlight(&shown, &self.query, current));
@@ -1393,6 +1403,7 @@ impl Pager {
             (to.under, ";4"),
             (to.strike, ";9"),
             (to.mark, ";7"),
+            (to.hidden, ";8"),
             (to.found == 1, ";30;43"),
             (to.found == 2, ";1;97;41"),
             (to.accent, ";36"),

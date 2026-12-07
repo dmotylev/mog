@@ -44,6 +44,7 @@ impl Img {
     }
 }
 
+#[cfg(test)]
 pub fn solid(w: u32, h: u32, c: Rgb) -> RgbaImage {
     RgbaImage::from_pixel(w, h, Rgba([c[0], c[1], c[2], 255]))
 }
@@ -193,9 +194,11 @@ impl Heads {
         })
     }
 
-    pub fn draw(&self, p: &HeadLayout, cw: usize, ch: usize, fg: Rgb, bg: Rgb) -> RgbaImage {
+    /// Draws the heading in `fg` on a transparent background, so that the
+    /// terminal's own background shows around the letters.
+    pub fn draw(&self, p: &HeadLayout, cw: usize, ch: usize, fg: Rgb) -> RgbaImage {
         let line_h = p.line_h;
-        let mut im = solid((p.cols * cw) as u32, (p.rows * ch) as u32, bg);
+        let mut im = RgbaImage::new((p.cols * cw) as u32, (p.rows * ch) as u32);
         let f = self.font.as_scaled(self.scale(p.size));
         let pad = (line_h - (f.ascent() - f.descent())) / 2.0;
         for (i, ln) in p.lines.iter().enumerate() {
@@ -219,10 +222,10 @@ impl Heads {
                     if px < 0 || py < 0 || px as u32 >= im.width() || py as u32 >= im.height() {
                         return;
                     }
+                    // Coverage is the alpha; overlapping glyphs keep the most.
                     let d = im.get_pixel_mut(px as u32, py as u32);
-                    for (v, f) in d.0.iter_mut().zip(fg) {
-                        *v = (f as f32 * cov + *v as f32 * (1.0 - cov)).round() as u8;
-                    }
+                    let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    *d = Rgba([fg[0], fg[1], fg[2], d.0[3].max(a)]);
                 });
             }
         }
@@ -261,8 +264,9 @@ pub fn fit(
 }
 
 /// `src` scaled to `dw` x `dh` over a `w` x `h` background.
-pub fn scaled(src: &RgbaImage, dw: u32, dh: u32, w: u32, h: u32, bg: Rgb) -> RgbaImage {
-    let mut im = solid(w, h, bg);
+/// `src` drawn at `dw` x `dh` in a transparent `w` x `h` box.
+pub fn scaled(src: &RgbaImage, dw: u32, dh: u32, w: u32, h: u32) -> RgbaImage {
+    let mut im = RgbaImage::new(w, h);
     let small = imageops::resize(src, dw, dh, imageops::FilterType::CatmullRom);
     imageops::overlay(&mut im, &small, 0, 0);
     im
@@ -291,15 +295,19 @@ mod tests {
                     for ln in &p.lines {
                         assert!(ln.width() <= p.cols, "text wider than image: {ln:?}");
                     }
-                    let im = h.draw(&p, cw, ch, [255; 3], [0; 3]);
+                    let im = h.draw(&p, cw, ch, [255; 3]);
                     assert_eq!(
                         (im.width() as usize, im.height() as usize),
                         (p.cols * cw, p.rows * ch)
                     );
-                    assert!(im.pixels().all(|p| p.0[3] == 255));
+                    assert!(
+                        im.pixels().all(|p| p.0[3] == 0 || p.0[..3] == [255; 3]),
+                        "drawn pixels are the text colour"
+                    );
+                    assert_eq!(im.get_pixel(0, 0).0[3], 0, "the background is transparent");
                     let mut bottom = im.rows().next_back().unwrap();
                     assert!(
-                        bottom.all(|px| px.0 == [0, 0, 0, 255]),
+                        bottom.all(|px| px.0[3] == 0),
                         "glyphs reach the bottom edge, so they are clipped"
                     );
                 }
@@ -315,8 +323,8 @@ mod tests {
     fn heading_has_ink() {
         let h = Heads::new(None).unwrap();
         let p = h.plan("Hello", 1, 80, 20, 45).unwrap();
-        let im = h.draw(&p, 20, 45, [255; 3], [0; 3]);
-        let lit = im.pixels().filter(|p| p.0[0] > 128).count();
+        let im = h.draw(&p, 20, 45, [255; 3]);
+        let lit = im.pixels().filter(|p| p.0[3] > 128).count();
         assert!(lit > 500, "{lit} lit pixels");
     }
 
