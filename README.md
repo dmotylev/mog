@@ -64,6 +64,8 @@ some-command | mog
 | `gg` `G` `Home` `End` | Go to the start or end |
 | `/` `n` `N` | Search, next and previous match; matches are highlighted |
 | Drag with the mouse | Select; letting go copies (OSC 52). The selection scrolls with the text |
+| Drag in a table | Inside one cell, selects that cell's text only; across cells, whole cells, copied as tab-separated values that paste into a spreadsheet |
+| Double-click a table cell | Copy the cell; on a header, its whole column. Triple-click copies the row |
 | Mouse wheel | Scroll three lines |
 | `Esc` | Clear the search highlight and the selection |
 | `s` | Switch between the page and its Markdown source |
