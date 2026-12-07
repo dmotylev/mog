@@ -243,7 +243,7 @@ fn trim_right(mut cs: Vec<Cell>) -> Vec<Cell> {
 /// Draws parts of the document as images. Each method may decline, in which
 /// case text is used.
 pub trait Hooks {
-    /// A level 1 or 2 heading.
+    /// A level 1, 2 or 3 heading.
     fn heading(&mut self, text: &str, level: u8, w: usize) -> Option<Frag>;
     /// A Mermaid block; `Err` holds a note shown above the source.
     fn diagram(&mut self, src: &str, w: usize) -> Result<Frag, String>;
@@ -310,12 +310,12 @@ impl Layouter<'_> {
                 let st = Style {
                     bold: true,
                     accent: true,
-                    under: h.level <= 2,
+                    under: h.level <= 3,
                     italic: h.level >= 5,
                     ..Style::default()
                 };
                 let text = self.inline(n, &st);
-                if h.level <= 2 {
+                if h.level <= 3 {
                     let plain = Line {
                         cells: text.clone(),
                         ..Line::default()
