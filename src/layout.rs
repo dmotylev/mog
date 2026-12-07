@@ -92,11 +92,49 @@ pub struct Placed {
     pub text: String,
 }
 
+/// Where a table's cells are, so a selection can follow them.
+#[derive(Clone, Debug, Default)]
+pub struct Table {
+    /// The document line of its top rule.
+    pub line: usize,
+    /// Its lines, rules included.
+    pub lines: usize,
+    /// The first line of each row's text, relative to `line`, and how many
+    /// lines it takes.
+    pub rows: Vec<(usize, usize)>,
+    /// The screen columns of each column, start inclusive, end exclusive.
+    pub cols: Vec<(usize, usize)>,
+    /// Each cell's text, unwrapped.
+    pub text: Vec<Vec<String>>,
+}
+
+impl Table {
+    /// The cell (row, column) under document line `i`, column `x`. A rule
+    /// belongs to the row above it, and the top rule to the first row.
+    pub fn cell_at(&self, i: usize, x: usize) -> Option<(usize, usize)> {
+        let rel = i.checked_sub(self.line).filter(|&r| r < self.lines)?;
+        let r = self.rows.iter().rposition(|&(s, _)| s <= rel).unwrap_or(0);
+        let c = self
+            .cols
+            .iter()
+            .position(|&(_, e)| x < e)
+            .unwrap_or(self.cols.len().saturating_sub(1));
+        Some((r, c))
+    }
+
+    /// Whether document line `i` holds text of row `r`.
+    pub fn in_row(&self, r: usize, i: usize) -> bool {
+        let (s, n) = self.rows[r];
+        (self.line + s..self.line + s + n).contains(&i)
+    }
+}
+
 /// A laid-out piece of the document.
 #[derive(Clone, Default)]
 pub struct Frag {
     pub lines: Vec<Line>,
     pub images: Vec<Placed>,
+    pub tables: Vec<Table>,
 }
 
 impl Frag {
@@ -121,6 +159,7 @@ impl Frag {
             last.extra = clean(&text.split_whitespace().collect::<Vec<_>>().join(" "));
         }
         Frag {
+            tables: Vec::new(),
             lines,
             images: vec![Placed {
                 line: 0,
@@ -143,6 +182,10 @@ impl Frag {
         self.images.extend(g.images.into_iter().map(|mut p| {
             p.line += base;
             p
+        }));
+        self.tables.extend(g.tables.into_iter().map(|mut t| {
+            t.line += base;
+            t
         }));
         self.lines.extend(g.lines);
     }
@@ -167,6 +210,12 @@ impl Frag {
         }
         for im in &mut self.images {
             im.col += width(rest);
+        }
+        let dx = width(rest);
+        for t in &mut self.tables {
+            for c in &mut t.cols {
+                *c = (c.0 + dx, c.1 + dx);
+            }
         }
         self
     }
@@ -553,13 +602,43 @@ impl Layouter<'_> {
                 ..Line::default()
             }
         };
+        let mut x = 0;
+        let spans = (0..n)
+            .map(|i| {
+                let (l, r) = pad(i);
+                let s = (x, x + l + ws[i] + r);
+                x = s.1 + 1;
+                s
+            })
+            .collect();
+        let text = rows
+            .iter()
+            .map(|row| {
+                (0..n)
+                    .map(|i| {
+                        row.get(i)
+                            .map(|c| c.iter().map(|c| c.s.as_str()).collect::<String>())
+                            .unwrap_or_default()
+                            .replace('\t', " ")
+                            .trim()
+                            .to_string()
+                    })
+                    .collect()
+            })
+            .collect();
         let mut f = Frag::default();
+        let mut t = Table {
+            cols: spans,
+            text,
+            ..Table::default()
+        };
         f.lines.push(rule("─", "┬"));
         for (ri, row) in rows.iter().enumerate() {
             let cols: Vec<Vec<Vec<Cell>>> = (0..n)
                 .map(|i| row.get(i).map(|c| wrap(c, ws[i])).unwrap_or_default())
                 .collect();
             let h = cols.iter().map(Vec::len).max().unwrap_or(0).max(1);
+            t.rows.push((f.lines.len(), h));
             for y in 0..h {
                 let mut ln = Vec::new();
                 for (i, col) in cols.iter().enumerate() {
@@ -591,6 +670,8 @@ impl Layouter<'_> {
             }
         }
         f.lines.push(rule("─", "┴"));
+        t.lines = f.lines.len();
+        f.tables.push(t);
         f
     }
 }
@@ -664,7 +745,7 @@ fn text_frag(cs: &[Cell], w: usize) -> Frag {
                 ..Line::default()
             })
             .collect(),
-        images: Vec::new(),
+        ..Frag::default()
     }
 }
 
@@ -898,6 +979,31 @@ mod tests {
     }
 
     #[test]
+    fn tables_record_their_cells() {
+        let f = layout("| a | bb |\n|---|---|\n| 1 | 2 |\n", 40);
+        let t = &f.tables[0];
+        assert_eq!(
+            (t.line, t.lines, t.rows.clone()),
+            (0, 5, vec![(1, 1), (3, 1)])
+        );
+        assert_eq!(t.cols, [(0, 4), (5, 10)]);
+        assert_eq!(t.text, [["a", "bb"], ["1", "2"]]);
+        assert_eq!(
+            t.cell_at(2, 6),
+            Some((0, 1)),
+            "the header's rule is the header's"
+        );
+        assert_eq!(t.cell_at(4, 99), Some((1, 1)));
+        assert_eq!(t.cell_at(5, 0), None);
+        // In a list item, the indent moves the columns along.
+        let f = layout("- item\n\n  | a | bb |\n  |---|---|\n  | 1 | 2 |\n", 40);
+        let t = &f.tables[0];
+        let x = f.lines[t.line + 1].plain().find('a').unwrap();
+        assert_eq!(t.cell_at(t.line + 1, x), Some((0, 0)));
+        assert_eq!(t.cols[0].0 + 1, x);
+    }
+
+    #[test]
     fn standalone_images() {
         struct Rec(Vec<String>);
         impl Hooks for Rec {
@@ -911,7 +1017,7 @@ mod tests {
                 self.0.push(dest.into());
                 Ok(Frag {
                     lines: vec![Line::default(); 2],
-                    images: vec![],
+                    ..Frag::default()
                 })
             }
         }

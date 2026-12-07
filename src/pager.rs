@@ -41,6 +41,32 @@ const COLOR_CHECK: Duration = Duration::from_secs(2);
 const LINE_MIX: u32 = 30;
 /// Palette colour of inline code: yellow.
 const INLINE_CODE: u8 = 3;
+/// Clicks closer together than this count as one double or triple click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// A table, by its index in the document, and a cell (row, column) of it.
+type TableCell = (usize, (usize, usize));
+
+/// What a mouse selection covers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Picked {
+    /// Text from one position to another, start first.
+    Flow((usize, usize), (usize, usize)),
+    /// Text inside one table cell (row, column).
+    Cell {
+        t: usize,
+        cell: (usize, usize),
+        s: (usize, usize),
+        e: (usize, usize),
+    },
+    /// Whole cells of a table: rows and columns, inclusive.
+    Cells {
+        t: usize,
+        rows: (usize, usize),
+        cols: (usize, usize),
+    },
+}
+
 /// Rows above the first file in the file list.
 const LIST_HEAD: usize = 2;
 
@@ -54,6 +80,9 @@ const HELP: &[(&str, &str)] = &[
     ("G End", "go to the end"),
     ("/ n N", "search, next and previous match"),
     ("drag", "select; letting go copies"),
+    ("", "in a table: one cell's text, or whole cells as TSV"),
+    ("2 clicks", "copy a table cell, or a header's column"),
+    ("3 clicks", "copy a table row"),
     ("Esc", "clear the search highlight and selection"),
     ("s", "switch between the page and its Markdown source"),
     ("c", "centre pictures, or align them left"),
@@ -356,6 +385,10 @@ pub struct Pager {
     /// started and where it is now.
     sel: Option<((usize, usize), (usize, usize))>,
     dragging: bool,
+    /// Table cells picked by a double or triple click.
+    block: Option<Picked>,
+    /// The last press on a table cell, and how many clicks it ended.
+    clicks: Option<(Instant, TableCell, u8)>,
     /// Show the Markdown source instead of the rendered page.
     source: bool,
     /// Whether selection tints are placed over pictures.
@@ -426,6 +459,8 @@ impl Pager {
             drawn_top: None,
             sel: None,
             dragging: false,
+            block: None,
+            clicks: None,
             source: false,
             tinted: false,
             message: String::new(),
@@ -725,6 +760,7 @@ impl Pager {
             None
         };
         self.sel = None; // positions refer to the old layout
+        self.block = None;
         self.dragging = false;
         let w = self.cols.max(1);
         self.doc = if self.source {
@@ -840,6 +876,7 @@ impl Pager {
         self.typing = false;
         self.matched = None;
         self.sel = None;
+        self.block = None;
         self.drawn_top = None;
         self.blank(b);
         match laid.filter(|(_, fit)| same && *fit == self.fit()) {
@@ -1558,8 +1595,8 @@ impl Pager {
     /// Tints pictures the selection touches, since the selected text under
     /// them cannot be seen: a translucent 1x1 image stretched over each.
     fn draw_selected_pictures(&mut self, b: &mut Vec<u8>) {
-        let touched: Vec<(usize, usize, usize, usize)> = match self.selection() {
-            Some((s, e)) => self
+        let touched: Vec<(usize, usize, usize, usize)> = match self.picked() {
+            Some(Picked::Flow(s, e)) => self
                 .doc
                 .images
                 .iter()
@@ -1576,7 +1613,7 @@ impl Pager {
                     )
                 })
                 .collect(),
-            None => Vec::new(),
+            _ => Vec::new(),
         };
         if touched.is_empty() && !self.tinted {
             return;
@@ -1605,21 +1642,84 @@ impl Pager {
         }
     }
 
-    /// The selection in order, start first.
-    fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+    /// The table and cell under a document position.
+    fn table_at(&self, (i, x): (usize, usize)) -> Option<TableCell> {
+        self.doc
+            .tables
+            .iter()
+            .enumerate()
+            .find_map(|(t, tb)| Some((t, tb.cell_at(i, x)?)))
+    }
+
+    /// What the selection covers. A drag inside one table cell stays in that
+    /// cell; one across cells of a table picks whole cells.
+    fn picked(&self) -> Option<Picked> {
+        if self.block.is_some() {
+            return self.block;
+        }
         let (a, h) = self.sel?;
-        (a != h).then(|| if a <= h { (a, h) } else { (h, a) })
+        if a == h {
+            return None;
+        }
+        let (s, e) = if a <= h { (a, h) } else { (h, a) };
+        Some(match (self.table_at(a), self.table_at(h)) {
+            (Some((t, ca)), Some((th, ch))) if t == th && ca == ch => {
+                Picked::Cell { t, cell: ca, s, e }
+            }
+            (Some((t, ca)), Some((th, ch))) if t == th => Picked::Cells {
+                t,
+                rows: (ca.0.min(ch.0), ca.0.max(ch.0)),
+                cols: (ca.1.min(ch.1), ca.1.max(ch.1)),
+            },
+            _ => Picked::Flow(s, e),
+        })
     }
 
     /// The selected columns of document line `i`, inclusive.
     fn selected_cols(&self, i: usize) -> Option<(usize, usize)> {
-        let (s, e) = self.selection()?;
-        if i < s.0 || i > e.0 {
-            return None;
+        let flow = |s: (usize, usize), e: (usize, usize)| {
+            if i < s.0 || i > e.0 {
+                return None;
+            }
+            let from = if i == s.0 { s.1 } else { 0 };
+            let to = if i == e.0 { e.1 } else { usize::MAX };
+            Some((from, to))
+        };
+        match self.picked()? {
+            Picked::Flow(s, e) => flow(s, e),
+            Picked::Cell { t, cell, s, e } => {
+                let tb = &self.doc.tables[t];
+                if !tb.in_row(cell.0, i) {
+                    return None;
+                }
+                let (cs, ce) = tb.cols[cell.1];
+                let (from, to) = flow(s, e)?;
+                let (from, to) = (from.max(cs), to.min(ce - 1));
+                (from <= to).then_some((from, to))
+            }
+            Picked::Cells { t, rows, cols } => {
+                let tb = &self.doc.tables[t];
+                (rows.0..=rows.1)
+                    .any(|r| tb.in_row(r, i))
+                    .then(|| (tb.cols[cols.0].0, tb.cols[cols.1].1 - 1))
+            }
         }
-        let from = if i == s.0 { s.1 } else { 0 };
-        let to = if i == e.0 { e.1 } else { usize::MAX };
-        Some((from, to))
+    }
+
+    /// Copies the selection to the clipboard and says how much it was.
+    fn copy(&mut self, b: &mut Vec<u8>) {
+        let text = self.selected_text();
+        let data = base64::engine::general_purpose::STANDARD.encode(&text);
+        let _ = write!(b, "\x1b]52;c;{data}\x1b\\");
+        let plural =
+            |n: usize, what: &str| format!("copied {n} {what}{}", if n == 1 { "" } else { "s" });
+        self.message = match self.picked() {
+            Some(Picked::Cell { .. }) => plural(1, "cell"),
+            Some(Picked::Cells { rows, cols, .. }) => {
+                plural((rows.1 - rows.0 + 1) * (cols.1 - cols.0 + 1), "cell")
+            }
+            _ => plural(text.lines().count(), "line"),
+        };
     }
 
     /// The document position under a mouse report.
@@ -1664,6 +1764,32 @@ impl Pager {
             0 if !m.release => {
                 self.message.clear();
                 let pos = self.position(m);
+                let hit = self.table_at(pos);
+                let now = Instant::now();
+                let n = match self.clicks {
+                    Some((at, cell, n)) if Some(cell) == hit && now - at < DOUBLE_CLICK => n + 1,
+                    _ => 1,
+                };
+                self.clicks = hit.map(|h| (now, h, n));
+                self.block = None;
+                if let Some((t, (r, c))) = hit
+                    && n >= 2
+                {
+                    // Twice picks the cell, or a header's column; three times
+                    // the row.
+                    let tb = &self.doc.tables[t];
+                    let (rows, cols) = (tb.rows.len() - 1, tb.cols.len() - 1);
+                    let (rows, cols) = match (n, r) {
+                        (2, 0) => ((0, rows), (c, c)),
+                        (2, _) => ((r, r), (c, c)),
+                        _ => ((r, r), (0, cols)),
+                    };
+                    self.block = Some(Picked::Cells { t, rows, cols });
+                    self.sel = None;
+                    self.dragging = false;
+                    self.copy(b);
+                    return false;
+                }
                 self.sel = Some((pos, pos));
                 self.dragging = true;
             }
@@ -1681,15 +1807,11 @@ impl Pager {
             }
             0 if self.dragging => {
                 self.dragging = false;
-                if self.selection().is_none() {
+                if self.picked().is_none() {
                     self.sel = None; // a click
                     return false;
                 }
-                let text = self.selected_text();
-                let data = base64::engine::general_purpose::STANDARD.encode(&text);
-                let _ = write!(b, "\x1b]52;c;{data}\x1b\\");
-                let n = text.lines().count();
-                self.message = format!("copied {n} line{}", if n == 1 { "" } else { "s" });
+                self.copy(b);
             }
             _ => {}
         }
@@ -1699,12 +1821,62 @@ impl Pager {
     /// The selected text. A picture with text of its own, such as a
     /// diagram, gives that text once; blank rows under pictures are left out.
     fn selected_text(&self) -> String {
-        let Some((s, e)) = self.selection() else {
-            return String::new();
+        let tsv = |row: &[String]| row.join("\t");
+        let (s, e) = match self.picked() {
+            None => return String::new(),
+            Some(Picked::Flow(s, e)) => (s, e),
+            Some(Picked::Cell { t, cell, s, e }) => {
+                // The selected part of each line of the cell, rejoined.
+                let tb = &self.doc.tables[t];
+                let mut words = Vec::new();
+                for i in s.0..=e.0 {
+                    if !tb.in_row(cell.0, i) {
+                        continue;
+                    }
+                    let Some((from, to)) = self.selected_cols(i) else {
+                        continue;
+                    };
+                    let mut col = 0;
+                    let mut text = String::new();
+                    for c in &self.doc.lines[i].cells {
+                        if col >= from && col <= to {
+                            text.push_str(&c.s);
+                        }
+                        col += c.w;
+                    }
+                    if !text.trim().is_empty() {
+                        words.push(text.trim().to_string());
+                    }
+                }
+                return words.join(" ");
+            }
+            Some(Picked::Cells { t, rows, cols }) => {
+                let tb = &self.doc.tables[t];
+                return (rows.0..=rows.1)
+                    .map(|r| tsv(&tb.text[r][cols.0..=cols.1]))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
         };
         let mut out: Vec<String> = Vec::new();
         let mut pictures = HashSet::new();
+        let mut rows = HashSet::new();
         for i in s.0..=e.0 {
+            // Table rows come whole, as tab-separated cells; rules not at all.
+            if let Some((t, tb)) = self
+                .doc
+                .tables
+                .iter()
+                .enumerate()
+                .find(|(_, tb)| (tb.line..tb.line + tb.lines).contains(&i))
+            {
+                if let Some(r) = (0..tb.rows.len()).find(|&r| tb.in_row(r, i))
+                    && rows.insert((t, r))
+                {
+                    out.push(tsv(&tb.text[r]));
+                }
+                continue;
+            }
             let pic = self
                 .doc
                 .images
@@ -1804,6 +1976,7 @@ impl Pager {
                 self.hl = false;
                 self.matched = None;
                 self.sel = None;
+                self.block = None;
             }
             "ctrl-l" => self.clear(b),
             "r" => self.reload(b),
@@ -1823,6 +1996,7 @@ impl Pager {
                     (self.cur + 1) % len
                 });
                 self.sel = None;
+                self.block = None;
             }
             "[" | "]" => {
                 let len = self.files.len();
@@ -1957,6 +2131,7 @@ mod tests {
         p.doc = Frag {
             lines: vec![Line::default(); lines],
             images,
+            ..Frag::default()
         };
         (p.rows, p.cols, p.gfx.cw, p.gfx.ch) = (5, 30, 20, 45);
         p
@@ -2175,6 +2350,85 @@ mod tests {
         p.mouse(m(0, 1, 0, false), &mut b);
         p.mouse(m(0, 1, 0, true), &mut b);
         assert!(p.sel.is_none() && b.is_empty(), "a click copies nothing");
+    }
+
+    #[test]
+    fn table_selection_follows_cells() {
+        let mut p = pager(0, vec![]);
+        p.src =
+            "Intro text.\n\n| Name | Qty |\n|---|---|\n| apple pie | 3 |\n| pear | 10 |\n".into();
+        (p.rows, p.cols) = (20, 40);
+        let mut b = Vec::new();
+        p.relayout(&mut b);
+        let t = p.doc.tables[0].clone();
+        assert_eq!(t.cols, [(0, 12), (13, 19)]);
+        assert_eq!(t.text[1], ["apple pie", "3"]);
+        // Rows of text: the header, then apple, then pear.
+        let top = p.top;
+        let row = |r: usize| t.line + t.rows[r].0 - top;
+        let m = |button, col, row, release| Mouse {
+            button,
+            col,
+            row,
+            release,
+        };
+        let copied = |p: &mut Pager, events: &[Mouse]| {
+            p.clicks = None;
+            let mut b = Vec::new();
+            for &e in events {
+                p.mouse(e, &mut b);
+            }
+            let s = String::from_utf8_lossy(&b).into_owned();
+            let data = s
+                .rsplit("\x1b]52;c;")
+                .next()
+                .unwrap()
+                .split('\x1b')
+                .next()
+                .unwrap();
+            let text = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap();
+            (String::from_utf8(text).unwrap(), p.message.clone())
+        };
+        let drag = |a: (usize, usize), h: (usize, usize)| {
+            [
+                m(0, a.0, a.1, false),
+                m(32, h.0, h.1, false),
+                m(0, h.0, h.1, true),
+            ]
+        };
+        let click = |x, y| [m(0, x, y, false), m(0, x, y, true)];
+
+        // Inside one cell: characters, and only that cell's.
+        let got = copied(&mut p, &drag((1, row(1)), (5, row(1))));
+        assert_eq!(got, ("apple".into(), "copied 1 cell".into()));
+        assert_eq!(p.selected_cols(row(1) + top), Some((1, 5)));
+        let got = copied(&mut p, &drag((1, row(1)), (11, row(1))));
+        assert_eq!(got.0, "apple pie", "stops at the cell's edge");
+
+        // Across cells: whole cells, as tab-separated values.
+        let got = copied(&mut p, &drag((2, row(1)), (15, row(2))));
+        assert_eq!(
+            got,
+            ("apple pie\t3\npear\t10".into(), "copied 4 cells".into())
+        );
+        assert_eq!(p.selected_cols(row(2) + top), Some((0, 18)));
+
+        // Twice on a cell picks it; on a header, its column; three times, a row.
+        let got = copied(&mut p, &[click(15, row(1)), click(15, row(1))].concat());
+        assert_eq!(got, ("3".into(), "copied 1 cell".into()));
+        let got = copied(&mut p, &[click(15, row(0)), click(15, row(0))].concat());
+        assert_eq!(got.0, "Qty\n3\n10");
+        let got = copied(
+            &mut p,
+            &[click(2, row(2)), click(2, row(2)), click(2, row(2))].concat(),
+        );
+        assert_eq!(got.0, "pear\t10");
+
+        // From outside the table, rows come whole and rules are left out.
+        let got = copied(&mut p, &drag((0, t.line - 2 - top), (3, row(2))));
+        assert_eq!(got.0, "Intro text.\n\nName\tQty\napple pie\t3\npear\t10");
     }
 
     #[test]
