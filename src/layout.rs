@@ -151,6 +151,12 @@ impl Frag {
         self.lines.push(Line::default());
     }
 
+    /// Centres a block `cols` wide in `w` columns, as for a picture.
+    pub fn centred(self, cols: usize, w: usize) -> Frag {
+        let pad = cells(&" ".repeat(w.saturating_sub(cols) / 2), &Style::default());
+        self.prefix(&pad, &pad)
+    }
+
     fn prefix(mut self, first: &[Cell], rest: &[Cell]) -> Frag {
         for (i, ln) in self.lines.iter_mut().enumerate() {
             let p = if i == 0 { first } else { rest };
@@ -849,6 +855,23 @@ mod tests {
         assert_eq!(dump(&f), "# Title\n\nSome *text*.\n\n- a\n- b\n");
         assert_eq!(f.lines[4].src, 4);
         assert!(f.lines[0].cells.iter().all(|c| !c.st.code));
+    }
+
+    #[test]
+    fn pictures_are_centred() {
+        let img = Rc::new(Img {
+            id: 1,
+            sent: Default::default(),
+            render: Box::new(|| image::RgbaImage::new(1, 1)),
+        });
+        let f = Frag::image(2, 10, img, "alt").centred(10, 31);
+        assert_eq!(f.images[0].col, 10);
+        assert_eq!(f.lines[0].plain(), format!("{}alt", " ".repeat(10)));
+        let wide = Frag::image(1, 40, Rc::clone(&f.images[0].img), "").centred(40, 31);
+        assert_eq!(
+            wide.images[0].col, 0,
+            "a picture wider than the pane starts at the edge"
+        );
     }
 
     #[test]

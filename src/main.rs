@@ -210,7 +210,8 @@ fn run(cli: Cli) -> Result<(), String> {
     let tty = Tty::open().map_err(|e| {
         format!("{e}; mog needs a terminal (inside Rex, use --pane; or --dump COLS for plain text)")
     })?;
-    let gfx = Gfx::new(heads, jobs, dir, theme, images);
+    let mut gfx = Gfx::new(heads, jobs, dir, theme, images);
+    gfx.centre = cfg.centre.unwrap_or(true);
     let mut pager = Pager::new(name, key, load, src, gfx);
     if let Some(p) = cli.file.as_ref().filter(|_| !stdin && !cli.delete_file) {
         pager.watch(p.clone());
