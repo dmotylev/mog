@@ -1,9 +1,28 @@
 name: CI
 
+# Docs and pictures need no build. The skill is compiled in (mog --skill),
+# so it still counts, and so do the workflows themselves.
 on:
   push:
     branches: [main]
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!**.md"
+      - "skills/**"
   pull_request:
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!**.md"
+      - "skills/**"
+
+# A newer push to a pull request replaces its older run. Runs on main each
+# get a group of their own, so none is cancelled, not even one waiting in
+# the queue: a cancelled run would show as failing on the README badge.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
