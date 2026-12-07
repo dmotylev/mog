@@ -1,1 +1,5 @@
 /target
+
+# Skills installed into this project by `gh skill install`; the source is skills/mog.
+/.agents/skills/
+/.claude/skills/
