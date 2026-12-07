@@ -112,6 +112,7 @@ fn csi_key(s: &str) -> Option<&'static str> {
         "[F" | "OF" | "[4~" | "[8~" => "end",
         "[5~" => "pgup",
         "[6~" => "pgdn",
+        "[Z" => "backtab",
         _ => return None,
     })
 }
@@ -268,7 +269,7 @@ mod tests {
         for s in [
             "j\x1b[",
             "A\x1b]11;rgb:1616/1111/2121\x1b",
-            "\\é\x1b[?62c\x04",
+            "\\é\x1b[?62c\x04\t\x1b[Z",
             "\x1b",
             "",
         ] {
@@ -285,6 +286,8 @@ mod tests {
                 k("é"),
                 r("[?62c"),
                 k("ctrl-d"),
+                k("tab"),
+                k("backtab"),
                 k("esc")
             ]
         );

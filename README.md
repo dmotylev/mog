@@ -69,7 +69,7 @@ some-command | mog
 | `s` | Switch between the page and its Markdown source |
 | `c` | Centre pictures and diagrams, or align them left |
 | `r` | Reload the file (also automatic when it changes) |
-| `Tab` | List the open files: `j` `k` `gg` `G` move, `Enter` or a click shows one, `x` closes it, `o` moves it out, `Esc` goes back |
+| `Tab` | List the open files, starting at the one shown before: `Tab` `Shift-Tab` `j` `k` `gg` `G` move, `Enter` or a click shows one, `x` closes it, `o` moves it out, `Esc` goes back |
 | `[` `]` | Previous and next file |
 | `x` | Close the file; closing the last one quits |
 | `o` | Move the file to a Rex pane of its own (also in the list) |

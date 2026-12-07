@@ -59,7 +59,7 @@ const HELP: &[(&str, &str)] = &[
     ("c", "centre pictures, or align them left"),
     ("r", "reload the file"),
     ("ctrl-l", "redraw the screen"),
-    ("Tab", "list open files"),
+    ("Tab", "list open files, starting at the one shown before"),
     ("[ ]", "previous and next file"),
     ("x", "close the file; closing the last one quits"),
     ("o", "move the file to a pane of its own"),
@@ -367,6 +367,8 @@ pub struct Pager {
     /// Open files in list order, and which one is shown.
     files: Vec<Entry>,
     cur: usize,
+    /// The file shown before the current one, where the list opens.
+    prev: usize,
     /// The file list, when shown, and its selected row.
     list: Option<usize>,
     /// Where the next relayout puts the view, instead of where it is now.
@@ -432,6 +434,7 @@ impl Pager {
             pending: None,
             files: vec![first],
             cur: 0,
+            prev: 0,
             list: None,
             restore: None,
             jobs_done: 0,
@@ -883,6 +886,7 @@ impl Pager {
 
     fn switch(&mut self, i: usize, b: &mut Vec<u8>) {
         if i != self.cur {
+            self.prev = self.cur;
             self.stash();
             self.show(i, b);
         }
@@ -895,10 +899,19 @@ impl Pager {
             return true;
         }
         self.files.remove(i);
+        let fix = |x: usize| if x > i { x - 1 } else { x };
         if i == self.cur {
+            if self.prev != i {
+                self.prev = fix(self.prev);
+            }
             self.show(i.min(self.files.len() - 1), b);
-        } else if i < self.cur {
-            self.cur -= 1;
+        } else {
+            self.cur = fix(self.cur);
+            self.prev = if self.prev == i {
+                self.cur
+            } else {
+                fix(self.prev)
+            };
         }
         self.prune(b);
         false
@@ -1004,6 +1017,7 @@ impl Pager {
         if !o.delete {
             e.watch = Some((o.path.clone(), stamp(&o.path)));
         }
+        self.prev = self.cur;
         self.stash();
         self.files.push(e);
         self.list = None;
@@ -1363,7 +1377,9 @@ impl Pager {
                 }
                 self.list = Some(sel.min(self.files.len() - 1));
             }
-            "esc" | "tab" | "q" | "ctrl-c" => self.close_list(b),
+            "tab" => self.list = Some((sel + 1) % (last + 1)),
+            "backtab" => self.list = Some((sel + last) % (last + 1)),
+            "esc" | "q" | "ctrl-c" => self.close_list(b),
             _ => {}
         }
         false
@@ -1798,8 +1814,14 @@ impl Pager {
                 self.drawn_top = None;
                 self.clear(b);
             }
-            "tab" => {
-                self.list = Some(self.cur);
+            "tab" | "backtab" => {
+                // On the file shown before, so Tab Enter goes back to it.
+                let len = self.files.len();
+                self.list = Some(if self.prev != self.cur && self.prev < len {
+                    self.prev
+                } else {
+                    (self.cur + 1) % len
+                });
                 self.sel = None;
             }
             "[" | "]" => {
@@ -2005,9 +2027,27 @@ mod tests {
         assert!(!p.key("[", &mut b));
         assert_eq!(p.cur, 2, "wraps around");
 
+        // The list opens on the file shown before; Tab and Shift-Tab move
+        // round it, and Tab Enter goes back and forth between two files.
+        assert!(!p.key("tab", &mut b));
+        assert_eq!(p.list, Some(0));
+        assert!(!p.key("tab", &mut b));
+        assert_eq!(p.list, Some(1));
+        assert!(!p.key("backtab", &mut b));
+        assert!(!p.key("backtab", &mut b));
+        assert_eq!(p.list, Some(2), "wraps around");
+        assert!(!p.key("esc", &mut b));
+        assert_eq!((p.list, p.cur), (None, 2));
+        assert!(!p.key("tab", &mut b));
+        assert!(!p.key("enter", &mut b));
+        assert_eq!(p.cur, 0);
+        assert!(!p.key("tab", &mut b));
+        assert!(!p.key("enter", &mut b));
+        assert_eq!(p.cur, 2);
+
         // The file list closes the selected file and keeps its row.
         assert!(!p.key("tab", &mut b));
-        assert_eq!(p.list, Some(2));
+        assert_eq!(p.list, Some(0));
         assert!(!p.key("g", &mut b));
         assert!(!p.key("g", &mut b));
         assert!(!p.key("x", &mut b));
