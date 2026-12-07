@@ -22,8 +22,8 @@ mog --pane path/to/doc.md        # opens a pane on the right, prints its block I
   permissions. Outside Rex, give the user `mog path/to/doc.md` to run in
   their own terminal.
 - Each time the user asks to see a file, run mog again, even if you opened it
-  before: they may have closed the pane, and you cannot tell. A new pane is
-  cheap.
+  before: they may have closed the pane, and you cannot tell. If it is still
+  open, mog focuses that pane instead of opening another.
 
 ## Options
 

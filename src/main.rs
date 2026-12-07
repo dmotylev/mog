@@ -247,6 +247,16 @@ fn open_pane(
             .unwrap_or_default();
         (cwd.join(file), name, false)
     };
+    // A file already open in a mog pane gets that pane focused, not a twin.
+    let record = (!temp).then(|| pane_record(&file));
+    if let Some(block) = record.as_deref().and_then(open_block)
+        && rex(&["block".into(), "focus".into(), block.clone().into()])
+            .is_ok_and(|o| o.status.success())
+    {
+        eprintln!("mog: {name} is already open; focused its pane");
+        println!("{block}");
+        return Ok(());
+    }
     let result = spawn_pane(
         cli, &exe, &cwd, &file, &name, temp, pane, theme, font, images,
     );
@@ -254,8 +264,27 @@ fn open_pane(
         let _ = std::fs::remove_file(&file);
     }
     let block = result?;
+    if let Some(r) = record {
+        let _ = std::fs::write(r, &block);
+    }
     println!("{block}");
     Ok(())
+}
+
+/// Where the block ID of the pane showing `file` is kept. A pane closes when
+/// its mog exits, so an ID that rex can still focus is that file's pane.
+fn pane_record(file: &Path) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    file.hash(&mut h);
+    std::env::temp_dir().join(format!("mog-pane-{:016x}", h.finish()))
+}
+
+fn open_block(record: &Path) -> Option<String> {
+    let id = std::fs::read_to_string(record).ok()?;
+    let id = id.trim();
+    id.starts_with("block:").then(|| id.to_string())
 }
 
 fn rex(args: &[OsString]) -> Result<std::process::Output, String> {
@@ -370,5 +399,25 @@ mod rex_tests {
         let sandbox = "Error: REX_SERVER: connecting to Rex server unix://x: dial unix x: connect: operation not permitted";
         assert!(rex_error(sandbox).starts_with("cannot reach the Rex server; a sandbox"));
         assert_eq!(rex_error("Error: nope\nmore"), "rex: Error: nope");
+    }
+
+    #[test]
+    fn pane_records() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(
+            pane_record(Path::new("sample.md")),
+            pane_record(&here.join("src/../sample.md"))
+        );
+        assert_ne!(
+            pane_record(Path::new("sample.md")),
+            pane_record(Path::new("README.md"))
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path().join("r");
+        assert_eq!(open_block(&r), None);
+        std::fs::write(&r, "block:01\n").unwrap();
+        assert_eq!(open_block(&r).as_deref(), Some("block:01"));
+        std::fs::write(&r, "junk").unwrap();
+        assert_eq!(open_block(&r), None);
     }
 }
