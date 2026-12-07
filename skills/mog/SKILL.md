@@ -26,6 +26,10 @@ mog --pane path/to/doc.md        # opens a pane on the right, prints its block I
 - Showing another file adds it to the mog pane already open, instead of a
   new pane: one pane holds them all. The user switches with Tab (a list) or
   `[` `]`. Say so when you show a second file.
+- Keep to that one pane for every document, whatever folder or project it
+  comes from and whoever opened the pane. Run plain `mog --pane FILE`; do
+  not add `--new` or a placement such as `--pane=below` unless the user asks
+  for a separate pane or a place.
 
 ## Options
 
@@ -38,6 +42,8 @@ mog --pane path/to/doc.md        # opens a pane on the right, prints its block I
   `rex block close "$id"`, with the printed ID, closes the pane and all its
   files. Never close your own pane (`$REX_BLOCK`).
 - `--new` opens a separate pane, only when the user asks for one.
+- A placement only applies when a new pane opens; with a mog pane already
+  in the tab, the file goes there.
 - `mog --dump 100 FILE` prints the plain text layout, if you need to read it.
 
 ## What renders well
