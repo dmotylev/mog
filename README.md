@@ -28,13 +28,13 @@ Node.js or browser is needed. It measures text with your system fonts.
 
 ## Install
 
-With [Homebrew](https://brew.sh), on macOS or Linux:
+With [Homebrew](https://brew.sh), on macOS (Apple silicon) or Linux:
 
 ```sh
 brew install dmotylev/tap/mog
 ```
 
-Or download a binary for macOS or Linux (Apple silicon, Intel, x86-64 or arm64)
+Or download a binary for macOS on Apple silicon, or Linux on x86-64 or arm64,
 from [Releases](https://github.com/dmotylev/mog/releases), and put `mog`
 somewhere on your `PATH`. Each archive has a build provenance attestation:
 

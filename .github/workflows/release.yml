@@ -18,8 +18,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Apple silicon only for now: macOS runners are scarce. An Intel
+          # build would be x86_64-apple-darwin, cross-compiled on macOS.
           - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-apple-darwin, os: macos-latest }
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
     runs-on: ${{ matrix.os }}
@@ -107,10 +108,6 @@ jobs:
               on_arm do
                 url "$url-aarch64-apple-darwin.tar.gz"
                 sha256 "$(sum aarch64-apple-darwin)"
-              end
-              on_intel do
-                url "$url-x86_64-apple-darwin.tar.gz"
-                sha256 "$(sum x86_64-apple-darwin)"
               end
             end
 
