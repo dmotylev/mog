@@ -4,6 +4,7 @@
 mod config;
 mod highlight;
 mod images;
+mod ipc;
 mod jobs;
 mod layout;
 mod mermaid;
@@ -21,7 +22,7 @@ use clap::{Parser, ValueEnum};
 
 use crate::jobs::Jobs;
 use crate::layout::{Layouter, dump};
-use crate::pager::{Gfx, Msg, Pager};
+use crate::pager::{Gfx, Msg, Pager, loader};
 use crate::raster::Heads;
 use crate::term::Tty;
 
@@ -52,6 +53,15 @@ struct Cli {
     #[arg(long, value_name = "WHERE", num_args = 0..=1, require_equals = true, default_missing_value = "right")]
     pane: Option<Pane>,
 
+    /// With --pane, open a new pane even if a mog pane in this tab could
+    /// show the file
+    #[arg(long)]
+    new: bool,
+
+    /// Close FILE in the mog pane of this Rex tab, leaving its other files
+    #[arg(long)]
+    close: bool,
+
     /// Config file [default: ~/.config/mog/config.toml]
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
@@ -67,6 +77,10 @@ struct Cli {
     /// Delete FILE when mog quits; used for piped input shown in a pane
     #[arg(long, hide = true)]
     delete_file: bool,
+
+    /// Take files from other mogs; used for panes opened with --pane
+    #[arg(long, hide = true)]
+    listen: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, serde::Deserialize)]
@@ -99,6 +113,9 @@ fn run(cli: Cli) -> Result<(), String> {
         print!("{SKILL}");
         return Ok(());
     }
+    if cli.close {
+        return close_file(&cli);
+    }
     let cfg = config::load(cli.config.as_deref())?;
     let theme = cli
         .theme
@@ -119,7 +136,8 @@ fn run(cli: Cli) -> Result<(), String> {
     let pane = cli.pane.or(cfg.pane).filter(|&p| p != Pane::Off);
     if let Some(pane) = pane {
         if std::env::var_os("REX_BLOCK").is_some() && cli.dump.is_none() {
-            return open_pane(&cli, stdin, pane, &theme, font.as_deref(), images);
+            let reuse = !cli.new && cfg.reuse.unwrap_or(true);
+            return open_pane(&cli, stdin, pane, reuse, &theme, font.as_deref(), images);
         }
         if cli.pane.is_some() {
             return Err(
@@ -130,32 +148,28 @@ fn run(cli: Cli) -> Result<(), String> {
         }
     }
 
-    let (load, dir): (Box<dyn Fn() -> Result<String, String>>, PathBuf) = if stdin {
+    type Load = Box<dyn Fn() -> Result<String, String>>;
+    let (load, dir, name, key): (Load, PathBuf, String, Option<PathBuf>) = if stdin {
         let mut data = String::new();
         std::io::stdin()
             .read_to_string(&mut data)
             .map_err(|e| format!("stdin: {e}"))?;
-        (Box::new(move || Ok(data.clone())), PathBuf::from("."))
+        let load: Load = Box::new(move || Ok(data.clone()));
+        (load, PathBuf::from("."), "stdin".into(), None)
     } else {
         let path = cli.file.clone().expect("checked above");
-        let dir = path
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or(Path::new("."))
-            .to_path_buf();
-        let show = path.display().to_string();
-        (
-            Box::new(move || std::fs::read_to_string(&path).map_err(|e| format!("{show}: {e}"))),
-            dir,
-        )
+        let (load, dir) = loader(&path, cli.delete_file)?;
+        let name = if cli.delete_file {
+            "stdin".into()
+        } else {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let key = (!cli.delete_file).then(|| std::fs::canonicalize(&path).unwrap_or(path));
+        (load, dir, name, key)
     };
-    let src = load();
-    if cli.delete_file
-        && let Some(p) = &cli.file
-    {
-        let _ = std::fs::remove_file(p);
-    }
-    let src = src?;
+    let src = load()?;
 
     if let Some(cols) = cli.dump {
         print!(
@@ -197,9 +211,17 @@ fn run(cli: Cli) -> Result<(), String> {
         format!("{e}; mog needs a terminal (inside Rex, use --pane; or --dump COLS for plain text)")
     })?;
     let gfx = Gfx::new(heads, jobs, dir, theme, images);
-    let mut pager = Pager::new(load, src, gfx);
+    let mut pager = Pager::new(name, key, load, src, gfx);
     if let Some(p) = cli.file.as_ref().filter(|_| !stdin && !cli.delete_file) {
         pager.watch(p.clone());
+    }
+    // Kept until mog quits, so other mogs can hand over files meanwhile.
+    let _listening = std::env::var("REX_BLOCK")
+        .ok()
+        .filter(|_| cli.listen)
+        .and_then(|block| ipc::listen(&block, tx.clone()).ok());
+    if _listening.is_some() {
+        pager.take_files(pass_on(&cli));
     }
     pager.run(tty, tx, rx)
 }
@@ -212,6 +234,7 @@ fn open_pane(
     cli: &Cli,
     stdin: bool,
     pane: Pane,
+    reuse: bool,
     theme: &str,
     font: Option<&Path>,
     images: bool,
@@ -247,15 +270,19 @@ fn open_pane(
             .unwrap_or_default();
         (cwd.join(file), name, false)
     };
-    // A file already open in a mog pane gets that pane focused, not a twin.
-    let record = (!temp).then(|| pane_record(&file));
-    if let Some(block) = record.as_deref().and_then(open_block)
-        && rex(&["block".into(), "focus".into(), block.clone().into()])
-            .is_ok_and(|o| o.status.success())
-    {
-        eprintln!("mog: {name} is already open; focused its pane");
-        println!("{block}");
-        return Ok(());
+    if reuse {
+        let req = ipc::Open {
+            path: file.clone(),
+            name: name.clone(),
+            delete: temp,
+            close: false,
+        };
+        if let Some(block) = reuse_pane(&req) {
+            let _ = rex(&["block".into(), "focus".into(), block.clone().into()]);
+            eprintln!("mog: showing {name} in the mog pane already open in this tab");
+            println!("{block}");
+            return Ok(());
+        }
     }
     let result = spawn_pane(
         cli, &exe, &cwd, &file, &name, temp, pane, theme, font, images,
@@ -264,27 +291,101 @@ fn open_pane(
         let _ = std::fs::remove_file(&file);
     }
     let block = result?;
-    if let Some(r) = record {
-        let _ = std::fs::write(r, &block);
-    }
     println!("{block}");
     Ok(())
 }
 
-/// Where the block ID of the pane showing `file` is kept. A pane closes when
-/// its mog exits, so an ID that rex can still focus is that file's pane.
-fn pane_record(file: &Path) -> PathBuf {
-    use std::hash::{Hash, Hasher};
-    let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    file.hash(&mut h);
-    std::env::temp_dir().join(format!("mog-pane-{:016x}", h.finish()))
+/// The settings a mog in a pane was given, to pass on to a mog it opens.
+fn pass_on(cli: &Cli) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    if let Some(t) = &cli.theme {
+        args.push(format!("--theme={t}").into());
+    }
+    if let Some(f) = &cli.font {
+        args.extend(["--font".into(), f.clone().into_os_string()]);
+    }
+    if cli.no_images {
+        args.push("--no-images".into());
+    }
+    if let Some(c) = &cli.config {
+        args.extend(["--config".into(), c.clone().into_os_string()]);
+    }
+    args
 }
 
-fn open_block(record: &Path) -> Option<String> {
-    let id = std::fs::read_to_string(record).ok()?;
-    let id = id.trim();
-    id.starts_with("block:").then(|| id.to_string())
+/// Mog panes in the current Rex tab, the newest first, that take files.
+/// REX_BLOCK names the tab, unless it is stale, as in an agent session
+/// that outlived its pane; then the active tab is used.
+fn tab_panes() -> Vec<String> {
+    let json = |args: &[&str]| -> Option<serde_json::Value> {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let out = rex(&args).ok().filter(|o| o.status.success())?;
+        serde_json::from_slice(&out.stdout).ok()
+    };
+    let Some(listed) = json(&["block", "ls", "--json"]) else {
+        return Vec::new();
+    };
+    let blocks = listed["blocks"].as_array().cloned().unwrap_or_default();
+    let me = std::env::var("REX_BLOCK").ok();
+    let window = match blocks
+        .iter()
+        .find(|b| b["block_id"].as_str() == me.as_deref())
+    {
+        Some(b) => b["window_id"].as_str().map(str::to_owned),
+        None => json(&["session", "inspect", "--json"])
+            .and_then(|s| s["active_window_id"].as_str().map(str::to_owned)),
+    };
+    let Some(window) = window else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = blocks
+        .iter()
+        .filter(|b| b["window_id"].as_str() == Some(&window))
+        .filter_map(|b| b["block_id"].as_str())
+        .filter(|id| Some(*id) != me.as_deref() && ipc::socket(id).exists())
+        .map(str::to_owned)
+        .collect();
+    // Block IDs are time-ordered UUIDs, so the newest pane sorts last.
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+    ids
+}
+
+/// Hands `req` to a mog pane in the current Rex tab and returns its ID.
+fn reuse_pane(req: &ipc::Open) -> Option<String> {
+    tab_panes().into_iter().find(|id| ipc::send(id, req))
+}
+
+/// `mog --close FILE`: closes FILE in whichever mog pane of the tab has it.
+fn close_file(cli: &Cli) -> Result<(), String> {
+    let file = cli
+        .file
+        .as_ref()
+        .filter(|f| f.as_os_str() != "-")
+        .ok_or("--close needs the FILE to close")?;
+    if std::env::var_os("REX_BLOCK").is_none() {
+        return Err("--close only works inside Rex".into());
+    }
+    let path = std::env::current_dir()
+        .map_err(|e| e.to_string())?
+        .join(file);
+    let req = ipc::Open {
+        path,
+        name: String::new(),
+        delete: false,
+        close: true,
+    };
+    let closed = tab_panes()
+        .into_iter()
+        .filter(|id| ipc::send(id, &req))
+        .count();
+    if closed == 0 {
+        return Err(format!(
+            "{} is not open in a mog pane in this Rex tab",
+            file.display()
+        ));
+    }
+    println!("closed {}", file.display());
+    Ok(())
 }
 
 fn rex(args: &[OsString]) -> Result<std::process::Output, String> {
@@ -353,6 +454,10 @@ fn spawn_pane(
         exe.as_os_str().into(),
     ]);
     args.extend(["--pane=off".into(), format!("--theme={theme}").into()]);
+    // A pane asked for with --new keeps to its file.
+    if !cli.new {
+        args.push("--listen".into());
+    }
     if let Some(f) = font {
         args.extend(["--font".into(), cwd.join(f).into_os_string()]);
     }
@@ -399,25 +504,5 @@ mod rex_tests {
         let sandbox = "Error: REX_SERVER: connecting to Rex server unix://x: dial unix x: connect: operation not permitted";
         assert!(rex_error(sandbox).starts_with("cannot reach the Rex server; a sandbox"));
         assert_eq!(rex_error("Error: nope\nmore"), "rex: Error: nope");
-    }
-
-    #[test]
-    fn pane_records() {
-        let here = std::env::current_dir().unwrap();
-        assert_eq!(
-            pane_record(Path::new("sample.md")),
-            pane_record(&here.join("src/../sample.md"))
-        );
-        assert_ne!(
-            pane_record(Path::new("sample.md")),
-            pane_record(Path::new("README.md"))
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let r = dir.path().join("r");
-        assert_eq!(open_block(&r), None);
-        std::fs::write(&r, "block:01\n").unwrap();
-        assert_eq!(open_block(&r).as_deref(), Some("block:01"));
-        std::fs::write(&r, "junk").unwrap();
-        assert_eq!(open_block(&r), None);
     }
 }

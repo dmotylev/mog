@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +16,7 @@ use image::RgbaImage;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
 
 use crate::images::{decode_image, image_key, local_image};
+use crate::ipc::Open;
 use crate::jobs::Jobs;
 use crate::layout::{
     Frag, Hooks, Layouter, Line, Placed, Style, block_starts, cells, source_frag, width,
@@ -35,6 +36,10 @@ const POLL: Duration = Duration::from_millis(500);
 /// How often to ask for the colours again. Mode 2031 reports only switches
 /// between dark and light, not a new theme of the same kind.
 const COLOR_CHECK: Duration = Duration::from_secs(2);
+/// Palette colour of inline code: yellow.
+const INLINE_CODE: u8 = 3;
+/// Rows above the first file in the file list.
+const LIST_HEAD: usize = 2;
 
 const HELP: &[(&str, &str)] = &[
     ("j k ↓ ↑ Enter", "scroll a line"),
@@ -50,6 +55,10 @@ const HELP: &[(&str, &str)] = &[
     ("s", "switch between the page and its Markdown source"),
     ("r", "reload the file"),
     ("ctrl-l", "redraw the screen"),
+    ("Tab", "list open files"),
+    ("[ ]", "previous and next file"),
+    ("x", "close the file; closing the last one quits"),
+    ("o", "move the file to a pane of its own"),
     ("?", "show this help"),
     ("q ZZ", "quit"),
 ];
@@ -59,6 +68,85 @@ pub enum Msg {
     Signal(i32),
     /// A background job finished.
     Jobs,
+    /// Another mog handed over a file to show or close; a close is answered
+    /// with whether the file was open.
+    Open(Open, Option<Sender<bool>>),
+}
+
+type Loader = Box<dyn Fn() -> Result<String, String>>;
+
+/// What a laid-out page depends on besides its source: the pane's size,
+/// cells and colours, the view, and how many background jobs had finished.
+#[derive(Clone, PartialEq)]
+struct Fit {
+    cols: usize,
+    cell: (usize, usize),
+    colors: (Rgb, Rgb, bool, bool),
+    pictures: bool,
+    source: bool,
+    jobs: u64,
+}
+
+/// Reads `path` for the pager, and the directory its images are relative
+/// to. A temporary file of piped input is read once and deleted.
+pub fn loader(path: &Path, delete: bool) -> Result<(Loader, PathBuf), String> {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let show = path.display().to_string();
+    if delete {
+        let data = std::fs::read_to_string(path).map_err(|e| format!("{show}: {e}"));
+        let _ = std::fs::remove_file(path);
+        let data = data?;
+        return Ok((Box::new(move || Ok(data.clone())), dir));
+    }
+    let path = path.to_path_buf();
+    Ok((
+        Box::new(move || std::fs::read_to_string(&path).map_err(|e| format!("{show}: {e}"))),
+        dir,
+    ))
+}
+
+/// An open file. The current file's document and view live in the pager
+/// itself; its entry holds only its name, key and directory until another
+/// file is shown and they swap.
+struct Entry {
+    name: String,
+    /// The canonical path, to find a file that is opened again; none for
+    /// piped input.
+    key: Option<PathBuf>,
+    dir: PathBuf,
+    load: Loader,
+    src: String,
+    watch: Option<(PathBuf, Option<(u64, SystemTime)>)>,
+    /// The view to return to: a block and a line within it.
+    view: (usize, usize),
+    /// The page as last laid out, and what it was laid out for; its
+    /// pictures stay in the terminal while the file is open.
+    laid: Option<(Frag, Fit)>,
+    source: bool,
+    query: String,
+    hl: bool,
+}
+
+impl Entry {
+    fn new(name: String, key: Option<PathBuf>, dir: PathBuf) -> Entry {
+        Entry {
+            name,
+            key,
+            dir,
+            load: Box::new(|| Ok(String::new())),
+            src: String::new(),
+            watch: None,
+            view: (0, 0),
+            laid: None,
+            source: false,
+            query: String::new(),
+            hl: false,
+        }
+    }
 }
 
 /// Turns document parts into pictures and remembers what the terminal holds.
@@ -234,7 +322,7 @@ impl Hooks for Gfx {
 
 pub struct Pager {
     tty: Option<Arc<Tty>>,
-    load: Box<dyn Fn() -> Result<String, String>>,
+    load: Loader,
     src: String,
     gfx: Gfx,
     /// The file to reload when it changes, and its last seen state.
@@ -267,6 +355,20 @@ pub struct Pager {
     help: bool,
     count: Option<usize>,
     pending: Option<char>,
+    /// Open files in list order, and which one is shown.
+    files: Vec<Entry>,
+    cur: usize,
+    /// The file list, when shown, and its selected row.
+    list: Option<usize>,
+    /// Where the next relayout puts the view, instead of where it is now.
+    restore: Option<(usize, usize)>,
+    /// Background jobs finished so far, so a page laid out while one was
+    /// still running is not reused.
+    jobs_done: u64,
+    /// Rename the Rex pane after the shown file.
+    retitle: bool,
+    /// Options for a mog that `o` opens in a pane of its own.
+    pop_args: Vec<std::ffi::OsString>,
 }
 
 /// Leaves the alternate screen even if the pager panics.
@@ -291,7 +393,10 @@ struct Pending {
 }
 
 impl Pager {
-    pub fn new(load: Box<dyn Fn() -> Result<String, String>>, src: String, gfx: Gfx) -> Pager {
+    /// A pager showing `src`, read by `load` from the file called `name`;
+    /// `key` is its canonical path.
+    pub fn new(name: String, key: Option<PathBuf>, load: Loader, src: String, gfx: Gfx) -> Pager {
+        let first = Entry::new(name, key, gfx.dir.clone());
         Pager {
             tty: None,
             load,
@@ -316,7 +421,21 @@ impl Pager {
             help: false,
             count: None,
             pending: None,
+            files: vec![first],
+            cur: 0,
+            list: None,
+            restore: None,
+            jobs_done: 0,
+            retitle: false,
+            pop_args: Vec::new(),
         }
+    }
+
+    /// Makes this the pane other mogs hand files to: it is named after the
+    /// file shown, and `o` moves a file to a new pane opened with `args`.
+    pub fn take_files(&mut self, args: Vec<std::ffi::OsString>) {
+        self.retitle = true;
+        self.pop_args = args;
     }
 
     /// Reloads the document whenever `path` changes.
@@ -409,11 +528,13 @@ impl Pager {
             .map_err(|e| e.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut early = Vec::new();
+        let mut opens = Vec::new();
         loop {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(Msg::Input(Event::Reply(r))) if is_da1(&r) => break,
                 Ok(Msg::Input(Event::Reply(r))) => self.reply(&r),
                 Ok(Msg::Input(Event::Key(k))) => early.push(k),
+                Ok(Msg::Open(o, answer)) => opens.push((o, answer)),
                 Ok(Msg::Signal(s)) if s != SIGWINCH => return Ok(()),
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => break,
@@ -424,6 +545,11 @@ impl Pager {
         self.measure();
         let mut b = Vec::new();
         self.relayout(&mut b);
+        for (o, answer) in opens {
+            if self.request(o, answer, &mut b) {
+                return Ok(());
+            }
+        }
         for k in early {
             if self.key(&k, &mut b) {
                 return Ok(());
@@ -510,7 +636,7 @@ impl Pager {
                 st.redraw = true;
             }
             Msg::Input(Event::Mouse(m)) => {
-                self.mouse(m, b);
+                st.quit |= self.mouse(m, b);
                 st.redraw = true;
             }
             // Mode 2031: the terminal switched between dark and light.
@@ -528,7 +654,14 @@ impl Pager {
                     st.relayout = true;
                 }
             }
-            Msg::Jobs => st.relayout = true,
+            Msg::Jobs => {
+                self.jobs_done += 1;
+                st.relayout = true;
+            }
+            Msg::Open(o, answer) => {
+                st.quit |= self.request(o, answer, b);
+                st.redraw = true;
+            }
             Msg::Signal(SIGWINCH) => st.settle = Some(Instant::now() + Duration::from_millis(70)),
             Msg::Signal(_) => st.quit = true,
         }
@@ -573,15 +706,7 @@ impl Pager {
 
     /// Rebuilds the document, keeping the same content at the top.
     fn relayout(&mut self, b: &mut Vec<u8>) {
-        let (mut anchor, mut delta) = (0, 0);
-        if let Some(ln) = self.doc.lines.get(self.top) {
-            anchor = ln.src;
-            delta = self.doc.lines[..self.top]
-                .iter()
-                .rev()
-                .take_while(|l| l.src == anchor)
-                .count();
-        }
+        let (anchor, delta) = self.restore.take().unwrap_or_else(|| self.anchor());
         let hooks: Option<&mut dyn Hooks> = if self.gfx.on() {
             Some(&mut self.gfx)
         } else {
@@ -600,17 +725,26 @@ impl Pager {
             .layout(w)
         };
         self.matched = None;
-        self.top = 0;
-        if let Some(i) = self.doc.lines.iter().position(|l| l.src == anchor) {
-            let same = self.doc.lines[i..]
-                .iter()
-                .take_while(|l| l.src == anchor)
-                .count();
-            self.top = i + delta.min(same.saturating_sub(1));
-        }
+        self.top = self.place((anchor, delta));
         self.clamp();
+        self.prune(b);
+    }
 
-        let used: HashSet<u32> = self.doc.images.iter().map(|p| p.img.id).collect();
+    /// Deletes pictures no open file uses from the terminal.
+    fn prune(&mut self, b: &mut Vec<u8>) {
+        // Pictures of other open files stay, to show them again quickly.
+        let used: HashSet<u32> = self
+            .doc
+            .images
+            .iter()
+            .chain(
+                self.files
+                    .iter()
+                    .flat_map(|e| &e.laid)
+                    .flat_map(|l| &l.0.images),
+            )
+            .map(|p| p.img.id)
+            .collect();
         let many = self.gfx.imgs.len() > 128;
         self.gfx.imgs.retain(|_, im| {
             if used.contains(&im.id) {
@@ -623,6 +757,248 @@ impl Pager {
             }
             !many
         });
+    }
+
+    /// The line of the page at `anchor`, as `anchor()` gave it.
+    fn place(&self, (src, delta): (usize, usize)) -> usize {
+        let Some(i) = self.doc.lines.iter().position(|l| l.src == src) else {
+            return 0;
+        };
+        let same = self.doc.lines[i..]
+            .iter()
+            .take_while(|l| l.src == src)
+            .count();
+        i + delta.min(same.saturating_sub(1))
+    }
+
+    /// The view's place that survives a relayout: the block at the top and
+    /// how many of its lines are above the view.
+    fn anchor(&self) -> (usize, usize) {
+        let Some(ln) = self.doc.lines.get(self.top) else {
+            return (0, 0);
+        };
+        let delta = self.doc.lines[..self.top]
+            .iter()
+            .rev()
+            .take_while(|l| l.src == ln.src)
+            .count();
+        (ln.src, delta)
+    }
+
+    /// Moves the current file's document into its entry.
+    fn stash(&mut self) {
+        let view = self.anchor();
+        let fit = self.fit();
+        let doc = std::mem::take(&mut self.doc);
+        let e = &mut self.files[self.cur];
+        e.laid = Some((doc, fit));
+        std::mem::swap(&mut e.load, &mut self.load);
+        std::mem::swap(&mut e.src, &mut self.src);
+        std::mem::swap(&mut e.watch, &mut self.watch);
+        e.view = view;
+        e.source = self.source;
+        e.query = std::mem::take(&mut self.query);
+        e.hl = self.hl;
+    }
+
+    /// Shows file `i` where the pager left it, after `stash` or after the
+    /// current file was closed.
+    fn show(&mut self, i: usize, b: &mut Vec<u8>) {
+        self.cur = i;
+        let e = &mut self.files[i];
+        std::mem::swap(&mut e.load, &mut self.load);
+        std::mem::swap(&mut e.src, &mut self.src);
+        std::mem::swap(&mut e.watch, &mut self.watch);
+        self.source = e.source;
+        self.query = std::mem::take(&mut e.query);
+        self.hl = e.hl;
+        self.gfx.dir = e.dir.clone();
+        let view = e.view;
+        let laid = e.laid.take();
+        self.title();
+        // Only the shown file is watched; read it again in case it changed.
+        let mut same = true;
+        if let Ok(src) = (self.load)() {
+            same = src == self.src;
+            self.src = src;
+        }
+        if let Some((path, last)) = &mut self.watch {
+            *last = stamp(path);
+        }
+        self.typing = false;
+        self.matched = None;
+        self.sel = None;
+        self.drawn_top = None;
+        self.blank(b);
+        match laid.filter(|(_, fit)| same && *fit == self.fit()) {
+            // Unchanged: keep the page, and the pictures already sent.
+            Some((doc, _)) => {
+                self.doc = doc;
+                self.top = self.place(view);
+                self.clamp();
+            }
+            None => {
+                self.restore = Some(view);
+                self.relayout(b);
+            }
+        }
+    }
+
+    fn fit(&self) -> Fit {
+        let g = &self.gfx;
+        Fit {
+            cols: self.cols,
+            cell: (g.cw, g.ch),
+            colors: (g.fg, g.bg, g.fg_ok, g.bg_ok),
+            pictures: g.on(),
+            source: self.source,
+            jobs: self.jobs_done,
+        }
+    }
+
+    /// Renames the Rex pane after the shown file, without waiting for rex.
+    fn title(&self) {
+        if !self.retitle {
+            return;
+        }
+        let label = format!("mog {}", self.files[self.cur].name);
+        thread::spawn(move || {
+            let _ = std::process::Command::new("rex")
+                .args(["block", "rename", "--", &label])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
+    }
+
+    fn switch(&mut self, i: usize, b: &mut Vec<u8>) {
+        if i != self.cur {
+            self.stash();
+            self.show(i, b);
+        }
+    }
+
+    /// Closes file `i` and reports whether it was the last one. Closing the
+    /// shown file shows the next one, or the one before if it was last.
+    fn close(&mut self, i: usize, b: &mut Vec<u8>) -> bool {
+        if self.files.len() == 1 {
+            return true;
+        }
+        self.files.remove(i);
+        if i == self.cur {
+            self.show(i.min(self.files.len() - 1), b);
+        } else if i < self.cur {
+            self.cur -= 1;
+        }
+        self.prune(b);
+        false
+    }
+
+    /// Handles a request from another mog and reports whether to quit.
+    fn request(&mut self, o: Open, answer: Option<Sender<bool>>, b: &mut Vec<u8>) -> bool {
+        if !o.close {
+            self.open(o, b);
+            return false;
+        }
+        let found = self.find(&o.path);
+        if let Some(a) = answer {
+            let _ = a.send(found.is_some());
+        }
+        found.is_some_and(|i| self.close(i, b))
+    }
+
+    /// Moves file `i` to a new pane of its own and reports whether that
+    /// left nothing to show.
+    fn pop(&mut self, i: usize, b: &mut Vec<u8>) -> bool {
+        if !self.retitle {
+            self.message = "o works in a pane opened with mog --pane".into();
+            return false;
+        }
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                self.message = e.to_string();
+                return false;
+            }
+        };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["--pane", "--new"]).args(&self.pop_args);
+        let piped = match &self.files[i].key {
+            Some(path) => {
+                cmd.arg("--").arg(path);
+                None
+            }
+            // Piped input has no file; hand over the text itself.
+            None => {
+                cmd.arg("-").stdin(std::process::Stdio::piped());
+                Some(if i == self.cur {
+                    self.src.clone()
+                } else {
+                    self.files[i].src.clone()
+                })
+            }
+        };
+        let run = cmd
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                if let (Some(text), Some(mut stdin)) = (piped, child.stdin.take()) {
+                    stdin.write_all(text.as_bytes())?;
+                }
+                child.wait_with_output()
+            });
+        match run {
+            Ok(out) if out.status.success() => self.close(i, b),
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                self.message = err.lines().next().unwrap_or("could not open a pane").into();
+                false
+            }
+            Err(e) => {
+                self.message = e.to_string();
+                false
+            }
+        }
+    }
+
+    /// The open file at `path`.
+    fn find(&self, path: &Path) -> Option<usize> {
+        let key = std::fs::canonicalize(path).unwrap_or(path.to_path_buf());
+        self.files.iter().position(|e| e.key.as_ref() == Some(&key))
+    }
+
+    /// Shows a file handed over by another mog, adding it to the list
+    /// unless it is there already.
+    fn open(&mut self, o: Open, b: &mut Vec<u8>) {
+        let key = (!o.delete).then(|| std::fs::canonicalize(&o.path).unwrap_or(o.path.clone()));
+        if let Some(i) = (!o.delete).then(|| self.find(&o.path)).flatten() {
+            if i == self.cur {
+                self.reload(b);
+            } else {
+                self.switch(i, b);
+            }
+            return;
+        }
+        let (load, dir) = match loader(&o.path, o.delete) {
+            Ok(l) => l,
+            Err(e) => return self.message = e,
+        };
+        let src = match load() {
+            Ok(s) => s,
+            Err(e) => return self.message = e,
+        };
+        let mut e = Entry::new(o.name, key, dir);
+        e.load = load;
+        e.src = src;
+        if !o.delete {
+            e.watch = Some((o.path.clone(), stamp(&o.path)));
+        }
+        self.stash();
+        self.files.push(e);
+        self.list = None;
+        self.help = false;
+        self.show(self.files.len() - 1, b);
     }
 
     fn bottom_line(&self) -> bool {
@@ -674,6 +1050,9 @@ impl Pager {
     fn draw(&mut self, b: &mut Vec<u8>) {
         if self.help {
             return self.draw_help(b);
+        }
+        if let Some(sel) = self.list {
+            return self.draw_list(b, sel);
         }
         // Upload before starting the synchronized frame, so it stays short.
         for p in &self.doc.images {
@@ -785,6 +1164,23 @@ impl Pager {
         }
     }
 
+    /// Empties the screen but keeps the pictures in the terminal, for
+    /// overlays and switching files: only their placements go.
+    fn blank(&mut self, b: &mut Vec<u8>) {
+        for id in self.placed.drain() {
+            let _ = write!(b, "\x1b_Ga=d,d=i,q=2,i={id},p=1\x1b\\");
+        }
+        if self.tinted {
+            let tint = self.gfx.tint();
+            let _ = write!(b, "\x1b_Ga=d,d=i,q=2,i={}\x1b\\", tint.id);
+            self.tinted = false;
+        }
+        b.extend_from_slice(b"\x1b[0m");
+        for y in 0..self.rows {
+            let _ = write!(b, "\x1b[{};1H\x1b[2K", y + 1);
+        }
+    }
+
     /// Clears the screen. Rex may drop pictures along with their
     /// placements, so all of them are sent again when next shown.
     fn clear(&mut self, b: &mut Vec<u8>) {
@@ -797,7 +1193,7 @@ impl Pager {
 
     fn draw_help(&mut self, b: &mut Vec<u8>) {
         b.extend_from_slice(b"\x1b[?2026h\x1b[?25l\x1b[0m");
-        self.clear(b);
+        self.blank(b);
         let key_w = HELP
             .iter()
             .map(|(k, _)| cells(k, &Style::default()).len())
@@ -849,6 +1245,110 @@ impl Pager {
         b.extend_from_slice(b"\x1b[?2026l");
     }
 
+    /// The first file the list shows, so that the selected one is in view.
+    fn list_top(&self, sel: usize) -> usize {
+        let room = self.rows.saturating_sub(LIST_HEAD + 2).max(1);
+        (sel + 1).saturating_sub(room)
+    }
+
+    fn draw_list(&mut self, b: &mut Vec<u8>, sel: usize) {
+        b.extend_from_slice(b"\x1b[?2026h\x1b[?25l\x1b[0m");
+        self.blank(b);
+        let dim = Style {
+            dim: true,
+            ..Style::default()
+        };
+        let mut lines = vec![
+            cells(
+                "Open files",
+                &Style {
+                    bold: true,
+                    accent: true,
+                    ..Style::default()
+                },
+            ),
+            vec![],
+        ];
+        let top = self.list_top(sel);
+        let room = self.rows.saturating_sub(LIST_HEAD + 2).max(1);
+        for (i, e) in self.files.iter().enumerate().skip(top).take(room) {
+            let mut ln = cells(
+                &format!("{} {}", if i == self.cur { '•' } else { ' ' }, e.name),
+                &Style {
+                    bold: i == self.cur,
+                    ..Style::default()
+                },
+            );
+            if let Some(k) = &e.key
+                && let Some(d) = k.parent()
+            {
+                ln.extend(cells(&format!("  {}", tilde(d)), &dim));
+            }
+            if i == sel {
+                for c in &mut ln {
+                    c.st.mark = true;
+                }
+            }
+            lines.push(ln);
+        }
+        lines.push(vec![]);
+        lines.push(cells(
+            "Enter shows the file, x closes it, o moves it to a pane of its own, Esc goes back.",
+            &dim,
+        ));
+        for (y, cs) in lines.into_iter().take(self.rows).enumerate() {
+            let _ = write!(b, "\x1b[{};1H", y + 1);
+            self.write_line(
+                b,
+                &Line {
+                    cells: cs,
+                    ..Line::default()
+                },
+                self.cols,
+            );
+        }
+        b.extend_from_slice(b"\x1b[?2026l");
+    }
+
+    /// Leaves the file list for the page.
+    fn close_list(&mut self, b: &mut Vec<u8>) {
+        self.list = None;
+        self.drawn_top = None;
+        self.blank(b);
+    }
+
+    /// Handles a key in the file list and reports whether to quit.
+    fn list_key(&mut self, k: &str, sel: usize, b: &mut Vec<u8>) -> bool {
+        let pending = self.pending.take();
+        let last = self.files.len() - 1;
+        match k {
+            "j" | "down" | "ctrl-n" => self.list = Some((sel + 1).min(last)),
+            "k" | "up" | "ctrl-p" => self.list = Some(sel.saturating_sub(1)),
+            "g" if pending == Some('g') => self.list = Some(0),
+            "g" => self.pending = Some('g'),
+            "home" => self.list = Some(0),
+            "G" | "end" => self.list = Some(last),
+            "enter" => {
+                self.close_list(b);
+                self.switch(sel, b);
+            }
+            "x" | "o" => {
+                let gone = if k == "x" {
+                    self.close(sel, b)
+                } else {
+                    self.pop(sel, b)
+                };
+                if gone {
+                    return true;
+                }
+                self.list = Some(sel.min(self.files.len() - 1));
+            }
+            "esc" | "tab" | "q" | "ctrl-c" => self.close_list(b),
+            _ => {}
+        }
+        false
+    }
+
     fn write_line(&self, b: &mut Vec<u8>, ln: &Line, w: usize) {
         let mut cur = Style::default();
         let mut used = 0;
@@ -856,9 +1356,14 @@ impl Pager {
             if used + c.w > w {
                 break;
             }
-            if c.st != cur {
-                self.sgr(b, &cur, &c.st);
-                cur = c.st.clone();
+            let st = if c.st.code && !ln.fill {
+                inline_code(&c.st)
+            } else {
+                Cow::Borrowed(&c.st)
+            };
+            if *st != cur {
+                self.sgr(b, &cur, &st);
+                cur = st.into_owned();
             }
             b.extend_from_slice(c.s.as_bytes());
             used += c.w;
@@ -1080,12 +1585,28 @@ impl Pager {
         ((self.top + m.row).min(last), m.col)
     }
 
-    fn mouse(&mut self, m: Mouse, b: &mut Vec<u8>) {
+    /// Handles a mouse report and reports whether to quit.
+    fn mouse(&mut self, m: Mouse, b: &mut Vec<u8>) -> bool {
         if self.help {
             if !m.release {
                 self.key("esc", b);
             }
-            return;
+            return false;
+        }
+        if let Some(sel) = self.list {
+            match m.button {
+                64 => self.list = Some(sel.saturating_sub(1)),
+                65 => self.list = Some((sel + 1).min(self.files.len() - 1)),
+                0 if !m.release => {
+                    let i = (self.list_top(sel) + m.row).wrapping_sub(LIST_HEAD);
+                    if m.row >= LIST_HEAD && i < self.files.len() {
+                        self.close_list(b);
+                        self.switch(i, b);
+                    }
+                }
+                _ => {}
+            }
+            return false;
         }
         match m.button {
             64 | 65 => {
@@ -1119,7 +1640,7 @@ impl Pager {
                 self.dragging = false;
                 if self.selection().is_none() {
                     self.sel = None; // a click
-                    return;
+                    return false;
                 }
                 let text = self.selected_text();
                 let data = base64::engine::general_purpose::STANDARD.encode(&text);
@@ -1129,6 +1650,7 @@ impl Pager {
             }
             _ => {}
         }
+        false
     }
 
     /// The selected text. A picture with text of its own, such as a
@@ -1179,10 +1701,13 @@ impl Pager {
         if self.help {
             self.help = false;
             self.drawn_top = None;
-            self.clear(b);
+            self.blank(b);
             return false;
         }
         self.message.clear();
+        if let Some(sel) = self.list {
+            return self.list_key(k, sel, b);
+        }
         if self.typing {
             match k {
                 "enter" => {
@@ -1240,11 +1765,48 @@ impl Pager {
             "ctrl-l" => self.clear(b),
             "r" => self.reload(b),
             "s" => self.toggle_source(b),
+            "tab" => {
+                self.list = Some(self.cur);
+                self.sel = None;
+            }
+            "[" | "]" => {
+                let len = self.files.len();
+                let step = if k == "]" {
+                    n as usize
+                } else {
+                    len - n as usize % len
+                };
+                self.switch((self.cur + step) % len, b);
+            }
+            "x" => return self.close(self.cur, b),
+            "o" => return self.pop(self.cur, b),
             _ => {}
         }
         self.clamp();
         false
     }
+}
+
+/// Inline code is coloured instead of shaded, which keeps runs of short
+/// code spans, as in tables of keys, from turning into a row of boxes.
+/// Code blocks keep their shading. A search match keeps its own colours.
+fn inline_code(st: &Style) -> Cow<'_, Style> {
+    let mut s = st.clone();
+    s.code = false;
+    if s.found == 0 && s.fg.is_none() {
+        s.fg = Some(INLINE_CODE);
+    }
+    Cow::Owned(s)
+}
+
+/// `dir` with the home directory shown as `~`.
+fn tilde(dir: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
+        && let Ok(rest) = dir.strip_prefix(&home)
+    {
+        return Path::new("~").join(rest).display().to_string();
+    }
+    dir.display().to_string()
 }
 
 /// Appends to the file named by MOG_LOG, for finding out what a terminal says.
@@ -1330,7 +1892,13 @@ mod tests {
     use crate::raster::solid;
 
     fn pager(lines: usize, images: Vec<Placed>) -> Pager {
-        let mut p = Pager::new(Box::new(|| Ok(String::new())), String::new(), gfx());
+        let mut p = Pager::new(
+            "a.md".into(),
+            None,
+            Box::new(|| Ok(String::new())),
+            String::new(),
+            gfx(),
+        );
         p.doc = Frag {
             lines: vec![Line::default(); lines],
             images,
@@ -1355,6 +1923,112 @@ mod tests {
             sent: Default::default(),
             render: Box::new(|| solid(40, 160, [0; 3])),
         })
+    }
+
+    #[test]
+    fn files_open_switch_and_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            let body: String = (0..40).map(|i| format!("{name} line {i}\n\n")).collect();
+            std::fs::write(&path, body).unwrap();
+            Open {
+                path,
+                name: name.into(),
+                delete: false,
+                close: false,
+            }
+        };
+        let (a, bb, c) = (file("a.md"), file("b.md"), file("c.md"));
+        let (load, _) = loader(&a.path, false).unwrap();
+        let src = load().unwrap();
+        let key = std::fs::canonicalize(&a.path).ok();
+        let mut p = Pager::new("a.md".into(), key, load, src, gfx());
+        (p.rows, p.cols) = (10, 40);
+        let mut b = Vec::new();
+        p.relayout(&mut b);
+        p.scroll(20);
+        let names = |p: &Pager| p.files.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        let first = |p: &Pager| p.doc.lines[p.top].plain();
+
+        p.open(bb.clone(), &mut b);
+        p.open(c.clone(), &mut b);
+        assert_eq!(names(&p), ["a.md", "b.md", "c.md"]);
+        assert_eq!(p.cur, 2);
+        assert!(
+            p.files[..2].iter().all(|e| e.laid.is_some()),
+            "hidden files keep their pages"
+        );
+        assert!(first(&p).starts_with("c.md line 0"));
+
+        // Opening a file again shows it, at the place it was left.
+        p.open(a.clone(), &mut b);
+        assert_eq!((p.cur, p.files.len()), (0, 3));
+        assert!(first(&p).starts_with("a.md line 10"), "{}", first(&p));
+
+        assert!(!p.key("]", &mut b));
+        assert_eq!(p.cur, 1);
+        assert!(!p.key("[", &mut b));
+        assert!(!p.key("[", &mut b));
+        assert_eq!(p.cur, 2, "wraps around");
+
+        // The file list closes the selected file and keeps its row.
+        assert!(!p.key("tab", &mut b));
+        assert_eq!(p.list, Some(2));
+        assert!(!p.key("g", &mut b));
+        assert!(!p.key("g", &mut b));
+        assert!(!p.key("x", &mut b));
+        assert_eq!(names(&p), ["b.md", "c.md"]);
+        assert_eq!((p.list, p.cur), (Some(0), 1));
+        assert!(!p.key("enter", &mut b));
+        assert_eq!((p.list, p.cur), (None, 0));
+        assert!(first(&p).starts_with("b.md line 0"));
+
+        // Closing the shown file shows the next one, or the one before it.
+        assert!(!p.key("x", &mut b));
+        assert_eq!(names(&p), ["c.md"]);
+        assert!(first(&p).starts_with("c.md"));
+        assert!(p.key("x", &mut b), "closing the last file quits");
+    }
+
+    #[test]
+    fn piped_files_are_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mog-1.md");
+        std::fs::write(&path, "# piped").unwrap();
+        let (load, _) = loader(&path, true).unwrap();
+        assert!(!path.exists());
+        assert_eq!(load().unwrap(), "# piped");
+        assert_eq!(load().unwrap(), "# piped");
+    }
+
+    #[test]
+    fn inline_code_is_coloured_not_shaded() {
+        let mut p = pager(1, vec![]);
+        (p.gfx.bg, p.gfx.bg_ok) = ([0; 3], true);
+        let code = Style {
+            code: true,
+            ..Style::default()
+        };
+        let mut ln = Line {
+            cells: cells("ls", &code),
+            ..Line::default()
+        };
+        let mut b = Vec::new();
+        p.write_line(&mut b, &ln, 10);
+        let inline = String::from_utf8_lossy(&b).into_owned();
+        assert!(
+            inline.contains(";33m") && !inline.contains(";48;2"),
+            "{inline:?}"
+        );
+        ln.fill = true;
+        b.clear();
+        p.write_line(&mut b, &ln, 10);
+        let block = String::from_utf8_lossy(&b).into_owned();
+        assert!(
+            block.contains(";48;2") && !block.contains(";33m"),
+            "{block:?}"
+        );
     }
 
     #[test]
@@ -1493,7 +2167,7 @@ mod tests {
             (&["k"], 6),
             (&["g", "g"], 0),
             (&["G"], 95),
-            (&["g", "x", "g"], 95),
+            (&["g", "w", "g"], 95),
             (&["ctrl-u"], 93),
             (&["1", "0", "k"], 83),
         ] {

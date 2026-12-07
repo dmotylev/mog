@@ -151,6 +151,7 @@ fn decode(b: &[u8]) -> (Option<Event>, usize) {
     if b[0] != 0x1b {
         return match b[0] {
             b'\r' | b'\n' => (key("enter"), 1),
+            b'\t' => (key("tab"), 1),
             0x7f | 8 => (key("backspace"), 1),
             c @ 1..=26 => (key(&format!("ctrl-{}", (b'a' + c - 1) as char)), 1),
             0..0x20 => (None, 1),

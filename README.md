@@ -63,6 +63,10 @@ some-command | mog
 | `Esc` | Clear the search highlight and the selection |
 | `s` | Switch between the page and its Markdown source |
 | `r` | Reload the file (also automatic when it changes) |
+| `Tab` | List the open files: `j` `k` `gg` `G` move, `Enter` or a click shows one, `x` closes it, `o` moves it out, `Esc` goes back |
+| `[` `]` | Previous and next file |
+| `x` | Close the file; closing the last one quits |
+| `o` | Move the file to a Rex pane of its own (also in the list) |
 | `ctrl-l` | Redraw the screen |
 | `?` | Show the keys |
 | `q` `ZZ` | Quit |
@@ -74,7 +78,9 @@ Counts work as in vim: `5j`, `3ctrl-d`.
 | `-t`, `--theme NAME` | Mermaid theme: `term` (default, built from the terminal's colours), `auto` (`dark` or `default` by background), or a Mermaid theme such as `forest` or `neutral` |
 | `--font FILE` | TTF, OTF or TTC font for headings (default Go Bold) |
 | `--no-images` | Text only |
-| `--pane[=WHERE]` | Open in a new Rex pane, `right` (default), `left`, `above` or `below`, or a new `tab`; see below |
+| `--pane[=WHERE]` | Open in a Rex pane, `right` (default), `left`, `above` or `below`, or a new `tab`; see below |
+| `--new` | With `--pane`, open a pane of its own, which other files do not go to |
+| `--close FILE` | Close FILE in the mog pane of this Rex tab, leaving its other files |
 | `-c`, `--config FILE` | Settings file (default `~/.config/mog/config.toml`) |
 | `--dump COLS` | Print the text layout and exit |
 
@@ -87,15 +93,20 @@ Every key is optional, and command-line options win:
 theme = "term"
 font = "~/Library/Fonts/Inter-Bold.ttf"   # relative paths start at this file
 images = true
-pane = "right"   # always open in a new Rex pane; ignored outside Rex
+pane = "right"   # always open in a Rex pane; ignored outside Rex
+reuse = true     # show files in the mog pane already open in the Rex tab
 ```
 
 ### In a Rex pane, for people and agents
 
 `--pane` opens mog in a new pane next to the current one and returns at once,
-printing the pane's block ID. Quitting mog closes the pane. If the file is
-already open in a mog pane, that pane is focused instead. Piped input works
-too; mog keeps it in a private temporary file that it deletes after reading.
+printing the pane's block ID. Quitting mog closes the pane. If the Rex tab
+already has a mog pane, the file opens there instead, next to the files it
+already shows, and that pane is focused; `Tab` lists them and `[` `]` step
+through them, `x` closes one and `o` moves one to a pane of its own.
+`--new` or `reuse = false` opens a pane per file. Piped input
+works too; mog keeps it in a private temporary file that it deletes after
+reading.
 mog reloads a file that changes, so the pane stays current while the file is
 being edited.
 
@@ -105,7 +116,8 @@ This makes it a way for a coding agent running in Rex to show you a document:
 mog --pane docs/design.md            # show a file beside the agent
 mog --pane=below CHANGES.md          # or below it
 generate-report | mog --pane         # show generated Markdown
-rex block close "$(mog --pane notes.md)"   # the printed ID closes it later
+mog --close notes.md                 # close one file, keep the others
+rex block close "$(mog --pane notes.md)"   # the printed ID closes the pane
 ```
 
 ### Teach your agent
