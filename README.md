@@ -12,7 +12,7 @@ everything else stays ordinary text you can select, copy and search.
 
 > *mog* (n.): a cat, especially one that does not have a pedigree.
 
-![mog showing sample.md in Rex, half in a dark theme and half in a light one: picture headings, a Mermaid diagram, styled text, a table and an image](docs/screenshot.png)
+![mog showing sample.md in Rex, half in a dark theme and half in a light one: picture headings, a Mermaid diagram, styled text, a table and an image](docs/screenshot-20261207-1718.png)
 
 ## Status
 
