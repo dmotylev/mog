@@ -126,7 +126,7 @@ run instead.
 
 | Markdown | Rendered as |
 | --- | --- |
-| `#` and `##` headings | Pictures with letters 2.25 and 1.5 times the size of the terminal's text, with the real text underneath so copying still works |
+| `#`, `##` and `###` headings | Pictures with letters 2.25, 1.6 and 1.25 times the size of the terminal's text, with the real text underneath so copying still works |
 | ` ```mermaid ` blocks | Pictures rendered by merman, scaled to fit the pane |
 | An image alone in a paragraph | Picture from a local PNG, JPEG, GIF, WebP, BMP or TIFF file |
 | Images inside text, remote images, SVG | `[image: alt]` text; nothing is fetched from the network |

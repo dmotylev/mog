@@ -38,7 +38,7 @@ mog --pane path/to/doc.md        # opens a pane on the right, prints its block I
 
 ## What renders well
 
-`#` and `##` headings become large pictures, ` ```mermaid ` blocks become
+`#`, `##` and `###` headings become large pictures, ` ```mermaid ` blocks become
 diagrams, and images alone in a paragraph are drawn from local files. Tables,
 task lists, quotes and fenced code with a language are styled. A diagram often
 says more than a long list of steps.

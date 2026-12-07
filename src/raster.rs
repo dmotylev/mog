@@ -87,10 +87,14 @@ impl HeadLayout {
     }
 }
 
-/// Heading size relative to the terminal's text: H2 is 1.5 times it and H1
-/// 1.5 times H2, so each step is as distinct as H2 is from H3 (plain text).
+/// Heading size relative to the terminal's text. Each step is about 1.3 to
+/// 1.4 times the one below; H4 and lower stay text.
 pub fn head_scale(level: u8) -> f32 {
-    if level == 1 { 2.25 } else { 1.5 }
+    match level {
+        1 => 2.25,
+        2 => 1.6,
+        _ => 1.25,
+    }
 }
 
 /// The terminal font's em in pixels, from its cell width: monospaced
@@ -273,7 +277,7 @@ mod tests {
         let h = Heads::new(None).unwrap();
         for (cw, ch) in [(20, 45), (23, 50), (41, 90), (8, 16)] {
             for w in [20, 31, 145] {
-                for level in 1..=2 {
+                for level in 1..=3 {
                     let Some(p) = h.plan(
                         "illicit lilt: a fairly long heading, Überschrift Заголовок",
                         level,
