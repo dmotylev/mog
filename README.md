@@ -93,7 +93,8 @@ pane = "right"   # always open in a new Rex pane; ignored outside Rex
 ### In a Rex pane, for people and agents
 
 `--pane` opens mog in a new pane next to the current one and returns at once,
-printing the pane's block ID. Quitting mog closes the pane. Piped input works
+printing the pane's block ID. Quitting mog closes the pane. If the file is
+already open in a mog pane, that pane is focused instead. Piped input works
 too; mog keeps it in a private temporary file that it deletes after reading.
 mog reloads a file that changes, so the pane stays current while the file is
 being edited.
