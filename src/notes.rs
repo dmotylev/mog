@@ -17,13 +17,19 @@ pub struct Note {
     pub block: usize,
 }
 
+/// A stretch of a page, from its first to its last (line, column).
+pub type Stretch = ((usize, usize), (usize, usize));
+
 /// Where a note sits on a laid-out page.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Spot {
     /// The line its band goes under.
     pub after: usize,
     /// The quoted text, first and last (line, column), if it was found.
-    pub quote: Option<((usize, usize), (usize, usize))>,
+    pub quote: Option<Stretch>,
+    /// The stretches it covers: one, or more for a table column, whose
+    /// cells have the rest of their rows between them.
+    pub parts: Vec<Stretch>,
 }
 
 /// Letters and digits only, lowercased.
@@ -69,14 +75,56 @@ pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot 
         chars[chars.len().saturating_sub(24)..].iter().collect(),
         chars[..chars.len().min(24)].iter().collect(),
     ];
-    let found = tries.iter().filter(|n| !n.is_empty()).find_map(|n| {
-        hay.match_indices(n.as_str())
-            .map(|(s, m)| {
-                let last = s + m.char_indices().last().map_or(0, |(k, _)| k);
-                (cell(s), cell(last))
-            })
+    // The (first, last) cells of `len` bytes of `hay` from `s`.
+    let span = |s: usize, len: usize| {
+        let last = s + hay[s..s + len].char_indices().last().map_or(0, |(k, _)| k);
+        (cell(s), cell(last))
+    };
+    let nearest = |n: &str| {
+        hay.match_indices(n)
+            .map(|(s, m)| span(s, m.len()))
             .min_by_key(|(a, _)| block_of(a.0).abs_diff(note.block))
-    });
+    };
+    // Each line of the quote in turn, as a table column is on the page.
+    let pieces = || {
+        let lines: Vec<String> = note
+            .quote
+            .lines()
+            .map(norm)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.len() < 2 {
+            return None;
+        }
+        hay.match_indices(lines[0].as_str())
+            .filter_map(|(s0, m)| {
+                let mut out = vec![(s0, m.len())];
+                for l in &lines[1..] {
+                    let from = out.last().map_or(0, |&(s, n)| s + n);
+                    let s = from + hay[from..].find(l.as_str())?;
+                    out.push((s, l.len()));
+                }
+                Some(out.iter().map(|&(s, n)| span(s, n)).collect::<Vec<_>>())
+            })
+            .min_by_key(|p| block_of(p[0].0.0).abs_diff(note.block))
+    };
+    let mut parts = Vec::new();
+    let found = match nearest(&needle).filter(|_| !needle.is_empty()) {
+        Some(q) => Some(q),
+        None => match pieces() {
+            Some(p) => {
+                parts = p;
+                Some((parts[0].0, parts[parts.len() - 1].1))
+            }
+            None => tries[1..]
+                .iter()
+                .filter(|n| !n.is_empty())
+                .find_map(|n| nearest(n)),
+        },
+    };
+    if parts.is_empty() {
+        parts.extend(found);
+    }
     let after = match found {
         Some((_, end)) => end.0,
         // Gone: under the end of its block, or of the page.
@@ -88,6 +136,7 @@ pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot 
     Spot {
         after: below(f, after),
         quote: found,
+        parts,
     }
 }
 
@@ -109,14 +158,116 @@ fn below(f: &Frag, i: usize) -> usize {
 /// Spaces at the left of a band's text.
 const MARGIN: usize = 2;
 
-/// A band of `w` columns showing `text`, with a cursor at char `cursor`
-/// while it is being edited. `src` is what its lines say they belong to.
-/// An empty band being edited shows `hint`.
-pub fn band(text: &str, w: usize, cursor: Option<usize>, src: usize, hint: &str) -> Vec<Line> {
+/// A comment's number, in superscript.
+pub fn sup(n: usize) -> String {
+    const DIGITS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+    n.to_string()
+        .bytes()
+        .map(|d| DIGITS[(d - b'0') as usize])
+        .collect()
+}
+
+/// Puts `label` in front of the stretch from `start` to `end`, or after
+/// it where there is no room in front. It goes into spaces already there
+/// in a table or a full line, and not into pictures. Gives the line and
+/// column from which it pushed the rest of the line along, and how far.
+pub fn tag(
+    f: &mut Frag,
+    start: (usize, usize),
+    end: (usize, usize),
+    label: &str,
+    w: usize,
+) -> Option<(usize, usize, usize)> {
+    let st = Style {
+        tag: true,
+        hilite: true,
+        ..Style::default()
+    };
+    let new = cells(label, &st);
+    let lw = crate::layout::width(&new);
+    let in_any = |f: &Frag, i: usize| {
+        let picture = f
+            .images
+            .iter()
+            .any(|p| (p.line..p.line + p.rows).contains(&i));
+        let table = f
+            .tables
+            .iter()
+            .any(|t| (t.line..t.line + t.lines).contains(&i));
+        (picture, table)
+    };
+    // The index of the cell at column `col` of `ln`.
+    let at = |ln: &Line, col: usize| {
+        let mut x = 0;
+        ln.cells.iter().position(|c| {
+            let here = x == col;
+            x += c.w;
+            here
+        })
+    };
+    let blank = |c: &crate::layout::Cell| c.s == " " && c.w == 1 && !c.st.tag;
+    // In front.
+    let (picture, table) = in_any(f, start.0);
+    if !picture
+        && let Some(ln) = f.lines.get_mut(start.0)
+        && let Some(k) = at(ln, start.1)
+    {
+        let room = crate::layout::width(&ln.cells) + lw <= w;
+        let spaces = ln.cells[..k].iter().rev().take_while(|c| blank(c)).count();
+        if spaces >= lw && (table || !room) {
+            ln.cells.splice(k - lw..k, new);
+            return None;
+        }
+        if room && !table {
+            ln.cells.splice(k..k, new);
+            return Some((start.0, start.1, lw));
+        }
+    }
+    // After.
+    let (picture, table) = in_any(f, end.0);
+    if picture {
+        return None;
+    }
+    let ln = f.lines.get_mut(end.0)?;
+    let k = at(ln, end.1)?;
+    let after = k + 1;
+    let room = crate::layout::width(&ln.cells) + lw <= w;
+    let spaces = ln.cells[after..].iter().take_while(|c| blank(c)).count();
+    if spaces >= lw && (table || !room) {
+        ln.cells.splice(after..after + lw, new);
+        None
+    } else if room && (!table || after + spaces == ln.cells.len()) {
+        // In a table, only at the end of the line, past its edge.
+        let col = crate::layout::width(&ln.cells[..after]);
+        ln.cells.splice(after..after, new);
+        Some((end.0, col, lw))
+    } else {
+        None
+    }
+}
+
+/// A band of `w` columns showing `text`, numbered `label`, with a cursor
+/// at char `cursor` while it is being edited. `src` is what its lines say
+/// they belong to. An empty band being edited shows `hint`.
+pub fn band(
+    text: &str,
+    label: &str,
+    w: usize,
+    cursor: Option<usize>,
+    src: usize,
+    hint: &str,
+) -> Vec<Line> {
     let st = Style {
         band: true,
         ..Style::default()
     };
+    // The number, then the text, indented past it on every row.
+    let first = if label.is_empty() {
+        " ".repeat(MARGIN)
+    } else {
+        format!(" {label} ")
+    };
+    let indent = first.chars().count();
     let placeholder = cursor.is_some() && text.is_empty();
     let mut out = Vec::new();
     let mut k = 0; // chars before this paragraph
@@ -151,7 +302,7 @@ pub fn band(text: &str, w: usize, cursor: Option<usize>, src: usize, hint: &str)
                 },
             ));
         }
-        let text_w = w.saturating_sub(2 * MARGIN).max(1);
+        let text_w = w.saturating_sub(indent + MARGIN).max(1);
         let mut rows = if cs.is_empty() {
             vec![Vec::new()]
         } else {
@@ -186,7 +337,12 @@ pub fn band(text: &str, w: usize, cursor: Option<usize>, src: usize, hint: &str)
             }
         }
         for row in rows {
-            let mut ln = cells(&" ".repeat(MARGIN), &st);
+            let lead = if out.is_empty() {
+                first.clone()
+            } else {
+                " ".repeat(indent)
+            };
+            let mut ln = cells(&lead, &st);
             ln.extend(row);
             out.push(Line {
                 cells: ln,
@@ -321,15 +477,15 @@ mod tests {
     fn bands_go_in_and_move_what_follows() {
         let mut f = page(SRC, 80);
         let t0 = f.tables[0].line;
-        let b = band("first\nsecond", 30, Some(5), 1, "");
+        let b = band("first\nsecond", "", 30, Some(5), 1, "");
         assert_eq!(b.len(), 2);
         assert!(b[0].cells.iter().any(|c| c.st.cursor), "cursor after first");
         // Typed spaces show, with the cursor after them.
-        let typed = band("ab  ", 30, Some(4), 0, "");
+        let typed = band("ab  ", "", 30, Some(4), 0, "");
         let row: String = typed[0].cells.iter().map(|c| c.s.as_str()).collect();
         assert_eq!(row, format!("{}ab   ", " ".repeat(MARGIN)));
         assert!(typed[0].cells.last().unwrap().st.cursor);
-        let typed = band("ab  x", 30, Some(2), 0, "");
+        let typed = band("ab  x", "", 30, Some(2), 0, "");
         assert!(typed[0].cells[MARGIN + 2].st.cursor, "on the first space");
         let (starts, shift) = insert(&mut f, vec![(2, b)]);
         assert_eq!(starts, [3]);
@@ -347,6 +503,61 @@ mod tests {
             p,
             "Comments on /p/plan.md:\n\n> Ship it\n> now\n(lines 3–4)\nwhy?\n\n\
              > x | y\n(no longer in the file)\nwhy?\n"
+        );
+    }
+
+    #[test]
+    fn numbers_go_in_front_of_the_text() {
+        assert_eq!((sup(1), sup(12)), ("¹".to_string(), "¹²".to_string()));
+        let mut f = page(SRC, 80);
+        let find = |f: &Frag, t: &str| {
+            let i = f.lines.iter().position(|l| l.plain().contains(t)).unwrap();
+            let p = f.lines[i].plain();
+            (i, p[..p.find(t).unwrap()].chars().count())
+        };
+        let (ship, col) = find(&f, "parser");
+        let end = (ship, col + 5);
+        assert_eq!(tag(&mut f, (ship, col), end, "¹", 80), Some((ship, col, 1)));
+        assert!(f.lines[ship].plain().contains("the ¹parser first"));
+        // In a table, into the space in front, moving nothing.
+        let (one, col) = find(&f, "one");
+        let before = f.lines[one].plain();
+        assert_eq!(tag(&mut f, (one, col), (one, col + 2), "²", 80), None);
+        let after = f.lines[one].plain();
+        assert!(after.contains("²one"), "{after}");
+        assert_eq!(after.chars().count(), before.chars().count());
+        // A full line: into a space in front, else after the end.
+        let full = f.lines[ship].plain();
+        let w = crate::layout::width(&f.lines[ship].cells);
+        assert_eq!(tag(&mut f, (ship, 0), (ship, 3), "³", w), None);
+        assert_eq!(f.lines[ship].plain(), full.replacen("Ship ", "Ship³", 1));
+        let (_, col) = find(&f, "first");
+        assert_eq!(tag(&mut f, (ship, col), (ship, col + 4), "⁴", w), None);
+        assert!(f.lines[ship].plain().contains("¹parser⁴first"));
+    }
+
+    #[test]
+    fn table_columns_and_row_ends() {
+        let src = "| Spot | Naps |\n|---|--:|\n| Keyboard | 3 |\n| Sunbeam | 7 |\n";
+        let n = note("Naps\n3\n7", 0);
+        let mut f = page(src, 60);
+        let s = locate(&f, &n, &|i| f.lines[i].src);
+        assert_eq!(s.parts.len(), 3, "{s:?}");
+        let ((l0, _), (l1, _)) = s.quote.unwrap();
+        assert!(f.lines[l0].plain().contains("Naps") && f.lines[l1].plain().contains('7'));
+        // In the source too, for the lines sent.
+        let sf = source_frag(src, 80);
+        let ss = locate(&sf, &n, &|_| 0);
+        assert_eq!(ss.quote.map(|q| (q.0.0, q.1.0)), Some((0, 3)));
+        // Numbers go into the padding in front of a cell.
+        let row = note("Sunbeam 7", 0);
+        let r = locate(&f, &row, &|i| f.lines[i].src);
+        let (a, e) = r.quote.unwrap();
+        let before = f.lines[a.0].plain();
+        assert_eq!(tag(&mut f, a, e, "¹", 60), None);
+        assert_eq!(
+            f.lines[a.0].plain(),
+            before.replacen(" Sunbeam", "¹Sunbeam", 1)
         );
     }
 }

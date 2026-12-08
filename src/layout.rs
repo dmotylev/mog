@@ -39,6 +39,9 @@ pub struct Style {
     pub added: bool,
     /// Gone since the file was last read: struck through.
     pub removed: bool,
+    /// A comment's number by the text it is about: shown, but not part of
+    /// the text, so never copied or searched.
+    pub tag: bool,
     /// A terminal palette colour, 0 to 255.
     pub fg: Option<u8>,
     pub link: Option<Rc<str>>,

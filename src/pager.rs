@@ -418,6 +418,8 @@ pub struct Pager {
     bands: Vec<(usize, usize, usize)>,
     /// Commented text on the page, first and last (line, column).
     noted: Vec<((usize, usize), (usize, usize))>,
+    /// The comment each of `noted` belongs to.
+    noted_by: Vec<usize>,
     /// The pane that showed the shown file, where comments go.
     pub from: Option<String>,
     /// Inside a bracketed paste.
@@ -521,6 +523,7 @@ impl Pager {
             edit: None,
             bands: Vec::new(),
             noted: Vec::new(),
+            noted_by: Vec::new(),
             from: None,
             pasting: false,
             help_top: 0,
@@ -1311,11 +1314,12 @@ impl Pager {
                 let current = self.matched.filter(|m| m.0 == i).map(|m| m.1);
                 shown = Cow::Owned(highlight(&shown, &self.query, current));
             }
-            for &(s, e) in &self.noted {
+            let editing = self.edit.as_ref().map(|e| e.note);
+            for (&(s, e), &k) in self.noted.iter().zip(&self.noted_by) {
                 if (s.0..=e.0).contains(&i) {
                     let from = if i == s.0 { s.1 } else { 0 };
                     let to = if i == e.0 { e.1 } else { usize::MAX };
-                    shown = Cow::Owned(tint(&shown, from, to));
+                    shown = Cow::Owned(tint(&shown, from, to, editing == Some(k)));
                 }
             }
             if let Some((from, to)) = self.selected_cols(i) {
@@ -1714,7 +1718,8 @@ impl Pager {
                 b.extend_from_slice(b";30;102");
             }
         }
-        if (to.band || to.hilite) && !to.code {
+        // A search match keeps its own colours, in highlighted text too.
+        if (to.band || to.hilite) && !to.code && to.found == 0 {
             let bg = self.gfx.bg;
             if self.gfx.bg_ok {
                 // Highlighter yellow over the background; a band is a darker
@@ -2324,6 +2329,7 @@ impl Pager {
         let mut doc = self.base.clone();
         self.bands.clear();
         self.noted.clear();
+        self.noted_by.clear();
         if !self.notes.is_empty() {
             let starts = if self.source {
                 block_starts(&self.src)
@@ -2344,11 +2350,21 @@ impl Pager {
                 .iter()
                 .map(|n| notes::locate(base, n, &block_of))
                 .collect();
+            // Numbered down the page, the same on the text and its band.
+            let mut order: Vec<usize> = (0..spots.len()).collect();
+            order.sort_by_key(|&k| (spots[k].after, spots[k].quote.map(|q| q.0), k));
+            let mut num = vec![0; spots.len()];
+            for (n, &k) in order.iter().enumerate() {
+                num[k] = n + 1;
+            }
+            let label = |k: usize| notes::sup(num[k]);
             let editing = self.edit.as_ref().map(|e| e.note);
             let hint = self.edit_hint();
             let mut ins = Vec::new();
             let mut which = Vec::new();
-            for (k, spot) in spots.iter().enumerate() {
+            // In number order, so bands under the same line follow it too.
+            for &k in &order {
+                let spot = &spots[k];
                 if !self.show_notes && editing != Some(k) {
                     continue;
                 }
@@ -2359,7 +2375,7 @@ impl Pager {
                 let src = base.lines.get(spot.after).map_or(0, |l| l.src);
                 ins.push((
                     spot.after,
-                    notes::band(text, self.cols.max(1), cursor, src, &hint),
+                    notes::band(text, &label(k), self.cols.max(1), cursor, src, &hint),
                 ));
                 which.push(k);
             }
@@ -2371,11 +2387,40 @@ impl Pager {
                 .enumerate()
                 .map(|(j, &k)| (starts[j], lens[j], k))
                 .collect();
+            self.noted_by = spots
+                .iter()
+                .enumerate()
+                .flat_map(|(k, s)| std::iter::repeat_n(k, s.parts.len()))
+                .collect();
             self.noted = spots
                 .iter()
-                .filter_map(|s| s.quote)
-                .map(|(a, e)| ((mv(a.0), a.1), (mv(e.0), e.1)))
+                .flat_map(|s| &s.parts)
+                .map(|&(a, e)| ((mv(a.0), a.1), (mv(e.0), e.1)))
                 .collect();
+            // Each shown band's number in front of its text, rightmost
+            // first; what it pushes along moves with it.
+            let mut todo: Vec<_> = which
+                .iter()
+                .filter_map(|&k| {
+                    let (a, e) = spots[k].quote?;
+                    Some(((mv(a.0), a.1), (mv(e.0), e.1), k))
+                })
+                .collect();
+            todo.sort_by_key(|&(a, _, _)| std::cmp::Reverse(a));
+            for j in 0..todo.len() {
+                let (a, e, k) = todo[j];
+                let Some((l, c, by)) = notes::tag(&mut doc, a, e, &label(k), self.cols.max(1))
+                else {
+                    continue;
+                };
+                let rest = todo[j + 1..].iter_mut().flat_map(|(a, e, _)| [a, e]);
+                let noted = self.noted.iter_mut().flat_map(|(s, e)| [s, e]);
+                for p in noted.chain(rest) {
+                    if p.0 == l && p.1 >= c {
+                        p.1 += by;
+                    }
+                }
+            }
             self.change_at = self.changes.iter().map(|&l| mv(l)).collect();
         } else {
             self.change_at = self.changes.clone();
@@ -2891,7 +2936,7 @@ fn current_text(cells: &[Cell], from: usize, to: usize) -> (String, bool) {
     let mut col = 0;
     let mut skipped = false;
     for c in cells {
-        if col >= from && col <= to {
+        if col >= from && col <= to && !c.st.tag {
             if c.st.removed {
                 gone = true;
                 skipped = true;
@@ -2943,14 +2988,35 @@ fn debug(msg: &str) {
 
 /// The line with cells from column `from` to `to`, inclusive, tinted as
 /// commented text.
-fn tint(ln: &Line, from: usize, to: usize) -> Line {
+fn tint(ln: &Line, from: usize, to: usize, strong: bool) -> Line {
     let mut out = ln.clone();
+    // The cells in range, in runs between table rules; each run is tinted
+    // from its first to its last real character, leaving out the margins
+    // and padding that only lay the page out.
     let mut col = 0;
-    for c in &mut out.cells {
+    let mut runs: Vec<Vec<usize>> = vec![Vec::new()];
+    for (k, c) in ln.cells.iter().enumerate() {
         if col >= from && col <= to {
-            c.st.hilite = true;
+            if c.st.line {
+                runs.push(Vec::new());
+            } else {
+                runs.last_mut().expect("one run at least").push(k);
+            }
         }
         col += c.w;
+    }
+    let real = |k: &&usize| !ln.cells[**k].s.trim().is_empty() && !ln.cells[**k].st.tag;
+    for run in runs {
+        if let (Some(&a), Some(&e)) = (run.iter().find(real), run.iter().rev().find(real)) {
+            for c in &mut out.cells[a..=e] {
+                c.st.hilite = true;
+                // The text of the comment being written: in the colours of
+                // the current search match.
+                if strong {
+                    c.st.found = 2;
+                }
+            }
+        }
     }
     out
 }
@@ -2977,7 +3043,7 @@ fn occurrences(ln: &Line, query: &str) -> Vec<(usize, usize)> {
     // Lowercased text, with the cell each byte came from.
     let mut text = String::new();
     let mut owner = Vec::new();
-    for (k, c) in ln.cells.iter().enumerate() {
+    for (k, c) in ln.cells.iter().enumerate().filter(|(_, c)| !c.st.tag) {
         let low = c.s.to_lowercase();
         owner.extend(std::iter::repeat_n(k, low.len()));
         text.push_str(&low);
@@ -3344,6 +3410,55 @@ mod tests {
     }
 
     #[test]
+    fn tint_leaves_out_margins_padding_and_rules() {
+        use crate::layout::{Style, cells};
+        let rule = Style {
+            line: true,
+            ..Style::default()
+        };
+        let mut c = cells("    Your clean laundry   ", &Style::default());
+        c.extend(cells("│", &rule));
+        c.extend(cells("  perfect ", &Style::default()));
+        let ln = Line {
+            cells: c,
+            ..Line::default()
+        };
+        let lit: String = tint(&ln, 0, 99, false)
+            .cells
+            .iter()
+            .map(|c| if c.st.hilite { '#' } else { '.' })
+            .collect();
+        assert_eq!(lit, "....##################......#######.");
+    }
+
+    #[test]
+    fn bands_under_one_line_follow_their_numbers() {
+        let mut p = pager(0, vec![]);
+        p.src = "Ship the parser first, then the cache.\n".into();
+        (p.rows, p.cols) = (30, 60);
+        let note = |quote: &str, text: &str| crate::notes::Note {
+            quote: quote.into(),
+            text: text.into(),
+            block: 0,
+        };
+        // Made last, but starting first: numbered first, banded first.
+        p.notes = vec![note("cache", "later"), note("Ship the parser", "earlier")];
+        let mut b = Vec::new();
+        p.relayout(&mut b);
+        let text: Vec<String> = p.doc.lines.iter().map(|l| l.plain()).collect();
+        assert!(
+            text[0].starts_with("¹Ship") && text[0].contains("²cache"),
+            "{text:?}"
+        );
+        assert_eq!(&text[1..3], [" ¹ earlier", " ² later"].map(String::from));
+        let tag = p.doc.lines[0].cells.iter().find(|c| c.st.tag).unwrap();
+        assert!(
+            tag.st.hilite && !tag.st.band,
+            "highlight colours, not a band's"
+        );
+    }
+
+    #[test]
     fn comments_open_under_the_text_and_follow_the_view() {
         let mut p = pager(0, vec![]);
         p.src =
@@ -3399,7 +3514,18 @@ mod tests {
         assert_eq!(p.notes[0].text, "hi\no");
         assert_eq!(p.bands, [(ship + 1, 2, 0)]);
         assert!(p.doc.lines[ship + 1].band && p.doc.lines[ship + 1].plain().contains("hi"));
-        assert_eq!(p.noted, [((ship, 9), (ship, 14))]);
+        assert_eq!(
+            p.noted,
+            [((ship, 10), (ship, 15))],
+            "moved along by the number"
+        );
+        // Numbered, after the text and at the start of its band.
+        assert!(p.doc.lines[ship].plain().contains("the ¹parser first"));
+        assert!(p.doc.lines[ship + 1].plain().starts_with(" ¹ hi"));
+        assert_eq!(
+            current_text(&p.doc.lines[ship].cells, 0, 99).0,
+            "Ship the parser first, then the cache."
+        );
         assert!(p.message.contains("S pastes"));
         // Hidden, the text closes up but stays tinted.
         assert!(!p.key(press("C"), &mut b));
@@ -3408,7 +3534,7 @@ mod tests {
         assert!(!p.key(press("C"), &mut b));
         // In the source view, under the source line.
         assert!(!p.key(press("s"), &mut b));
-        let src_ship = line(&p, "**parser**");
+        let src_ship = line(&p, "**¹parser**");
         assert_eq!(p.bands, [(src_ship + 1, 2, 0)]);
         assert!(!p.key(press("s"), &mut b));
         // Clicking the band edits it; Esc keeps the saved text.
