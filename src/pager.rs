@@ -20,9 +20,10 @@ use crate::ipc::Open;
 use crate::jobs::Jobs;
 use crate::keys::{self, Act, Keys};
 use crate::layout::{
-    Frag, Hooks, Layouter, Line, Placed, Style, block_starts, cells, source_frag, width,
+    Cell, Frag, Hooks, Layouter, Line, Placed, Style, block_starts, cells, source_frag, width,
 };
 use crate::mermaid::{self, Theme};
+use crate::notes::{self, Note};
 use crate::raster::{Heads, Img, MERMAID_SCALE, Rgb, dark, fit, hex, scaled};
 use crate::term::{Decoder, Event, Mouse, Tty, is_da1, parse_cell_size, parse_color};
 use keybinds::{Key, KeyInput, Mods};
@@ -68,6 +69,15 @@ enum Picked {
         cols: (usize, usize),
     },
 }
+
+/// One file's comments on their way: its index, label, source, the pane
+/// that showed it, and the comments.
+type Outgoing<'a> = (usize, String, &'a str, Option<&'a str>, &'a [Note]);
+
+/// Highlighter yellow, behind commented text; comment bands use a darker
+/// shade of it.
+pub const HIGHLIGHT: [u8; 3] = [255, 214, 40];
+pub const HIGHLIGHT_DARK: [u8; 3] = [170, 135, 0];
 
 /// Rows above the first file in the file list.
 const LIST_HEAD: usize = 2;
@@ -139,6 +149,9 @@ struct Entry {
     source: bool,
     query: String,
     hl: bool,
+    /// Comments not yet sent, and the pane that showed the file.
+    notes: Vec<Note>,
+    from: Option<String>,
 }
 
 impl Entry {
@@ -155,8 +168,19 @@ impl Entry {
             source: false,
             query: String::new(),
             hl: false,
+            notes: Vec::new(),
+            from: None,
         }
     }
+}
+
+/// A comment being written: which note, its text so far, and the cursor
+/// as a char index.
+struct Edit {
+    note: usize,
+    buf: String,
+    at: usize,
+    new: bool,
 }
 
 /// Turns document parts into pictures and remembers what the terminal holds.
@@ -373,7 +397,26 @@ pub struct Pager {
     help: bool,
     count: Option<usize>,
     /// The key tables, which also hold a key sequence in progress.
-    keys: Keys,
+    pub keys: Keys,
+    /// The page as laid out, before comment bands go in; `doc` has them.
+    base: Frag,
+    /// Comments on the shown file, not yet sent.
+    notes: Vec<Note>,
+    show_notes: bool,
+    edit: Option<Edit>,
+    /// Bands on the page: first line, lines, and which note.
+    bands: Vec<(usize, usize, usize)>,
+    /// Commented text on the page, first and last (line, column).
+    noted: Vec<((usize, usize), (usize, usize))>,
+    /// The pane that showed the shown file, where comments go.
+    pub from: Option<String>,
+    /// Inside a bracketed paste.
+    pasting: bool,
+    /// How far the help screen is scrolled.
+    help_top: usize,
+    /// Behind commented text, and comment bands.
+    pub highlight: [u8; 3],
+    pub band: [u8; 3],
     /// Open files in list order, and which one is shown.
     files: Vec<Entry>,
     cur: usize,
@@ -398,7 +441,7 @@ struct Screen(Arc<Tty>);
 impl Drop for Screen {
     fn drop(&mut self) {
         let _ = self.0.write(
-            b"\x1b[0m\x1b[?2026l\x1b[?25h\x1b[<u\x1b[?2031l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l",
+            b"\x1b[0m\x1b[?2026l\x1b[?25h\x1b[<u\x1b[?2004l\x1b[?2031l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l",
         );
     }
 }
@@ -444,6 +487,17 @@ impl Pager {
             help: false,
             count: None,
             keys: Keys::default(),
+            base: Frag::default(),
+            notes: Vec::new(),
+            show_notes: true,
+            edit: None,
+            bands: Vec::new(),
+            noted: Vec::new(),
+            from: None,
+            pasting: false,
+            help_top: 0,
+            highlight: HIGHLIGHT,
+            band: HIGHLIGHT_DARK,
             files: vec![first],
             cur: 0,
             prev: 0,
@@ -512,8 +566,10 @@ impl Pager {
         // the text, instead of the terminal's, which stays on screen.
         // Kitty keyboard flag 1 tells Shift+Enter from Enter, and Esc from
         // the start of a sequence; terminals without it ignore the request.
-        tty.write(b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2031h\x1b[>1u\x1b[2J")
-            .map_err(|e| e.to_string())?;
+        tty.write(
+            b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2031h\x1b[?2004h\x1b[>1u\x1b[2J",
+        )
+        .map_err(|e| e.to_string())?;
         let screen = Screen(Arc::clone(&tty));
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -666,6 +722,9 @@ impl Pager {
                 st.redraw = true;
             }
             // Mode 2031: the terminal switched between dark and light.
+            Msg::Input(Event::Reply(r)) if r == "[200~" || r == "[201~" => {
+                self.pasting = r == "[200~";
+            }
             Msg::Input(Event::Reply(r)) if r.starts_with("[?997;") => {
                 debug(&format!("colour scheme changed {r:?}"));
                 b.extend_from_slice(COLOR_QUERY.as_bytes());
@@ -743,7 +802,7 @@ impl Pager {
         self.block = None;
         self.dragging = false;
         let w = self.cols.max(1);
-        self.doc = if self.source {
+        self.base = if self.source {
             source_frag(&self.src, w)
         } else {
             Layouter {
@@ -753,6 +812,7 @@ impl Pager {
             }
             .layout(w)
         };
+        self.apply_notes();
         self.matched = None;
         self.top = self.place((anchor, delta));
         self.clamp();
@@ -818,9 +878,13 @@ impl Pager {
     fn stash(&mut self) {
         let view = self.anchor();
         let fit = self.fit();
-        let doc = std::mem::take(&mut self.doc);
+        let doc = std::mem::take(&mut self.base);
+        self.doc = Frag::default();
+        self.edit = None;
         let e = &mut self.files[self.cur];
         e.laid = Some((doc, fit));
+        std::mem::swap(&mut e.notes, &mut self.notes);
+        std::mem::swap(&mut e.from, &mut self.from);
         std::mem::swap(&mut e.load, &mut self.load);
         std::mem::swap(&mut e.src, &mut self.src);
         std::mem::swap(&mut e.watch, &mut self.watch);
@@ -839,6 +903,8 @@ impl Pager {
         std::mem::swap(&mut e.src, &mut self.src);
         std::mem::swap(&mut e.watch, &mut self.watch);
         self.source = e.source;
+        std::mem::swap(&mut e.notes, &mut self.notes);
+        std::mem::swap(&mut e.from, &mut self.from);
         self.query = std::mem::take(&mut e.query);
         self.hl = e.hl;
         self.gfx.dir = e.dir.clone();
@@ -863,7 +929,8 @@ impl Pager {
         match laid.filter(|(_, fit)| same && *fit == self.fit()) {
             // Unchanged: keep the page, and the pictures already sent.
             Some((doc, _)) => {
-                self.doc = doc;
+                self.base = doc;
+                self.apply_notes();
                 self.top = self.place(view);
                 self.clamp();
             }
@@ -1019,6 +1086,9 @@ impl Pager {
             } else {
                 self.switch(i, b);
             }
+            if o.from.is_some() {
+                self.from = o.from;
+            }
             return;
         }
         let (load, dir) = match loader(&o.path, o.delete) {
@@ -1030,6 +1100,7 @@ impl Pager {
             Err(e) => return self.message = e,
         };
         let mut e = Entry::new(o.name, key, dir);
+        e.from = o.from;
         e.load = load;
         e.src = src;
         if !o.delete {
@@ -1132,6 +1203,13 @@ impl Pager {
             if self.hl {
                 let current = self.matched.filter(|m| m.0 == i).map(|m| m.1);
                 shown = Cow::Owned(highlight(&shown, &self.query, current));
+            }
+            for &(s, e) in &self.noted {
+                if (s.0..=e.0).contains(&i) {
+                    let from = if i == s.0 { s.1 } else { 0 };
+                    let to = if i == e.0 { e.1 } else { usize::MAX };
+                    shown = Cow::Owned(tint(&shown, from, to));
+                }
             }
             if let Some((from, to)) = self.selected_cols(i) {
                 shown = Cow::Owned(select(&shown, from, to));
@@ -1243,10 +1321,9 @@ impl Pager {
         }
     }
 
-    fn draw_help(&mut self, b: &mut Vec<u8>) {
-        b.extend_from_slice(b"\x1b[?2026h\x1b[?25l\x1b[0m");
-        self.blank(b);
-        let rows: Vec<(String, &str)> = keys::help(keys::PAGE)
+    /// The help screen's lines.
+    fn help_lines(&self) -> Vec<Vec<Cell>> {
+        let rows: Vec<(String, &str)> = keys::help(&self.keys.page)
             .into_iter()
             .chain(keys::MOUSE.iter().map(|(k, w)| (k.to_string(), *w)))
             .collect();
@@ -1273,6 +1350,18 @@ impl Pager {
             lines.push(ln);
         }
         lines.push(vec![]);
+        let dim = Style {
+            dim: true,
+            ..Style::default()
+        };
+        let path = crate::config::default_path()
+            .map(|p| tilde(&p))
+            .unwrap_or_else(|| "~/.config/mog/config.toml".into());
+        lines.push(cells(
+            &format!("Keys and colours can be set in {path};"),
+            &dim,
+        ));
+        lines.push(cells("mog --print-config shows every setting.", &dim));
         lines.push(cells(
             "Counts work as in vim, as in 5j or 3ctrl-d.",
             &Style {
@@ -1281,13 +1370,35 @@ impl Pager {
             },
         ));
         lines.push(cells(
-            "Press any key to go back.",
+            if lines.len() + 1 > self.rows {
+                "j k scroll; any other key goes back."
+            } else {
+                "Press any key to go back."
+            },
             &Style {
                 dim: true,
                 ..Style::default()
             },
         ));
-        for (y, cs) in lines.into_iter().take(self.rows).enumerate() {
+        lines
+    }
+
+    /// How far the help can scroll.
+    fn help_max(&self) -> usize {
+        self.help_lines().len().saturating_sub(self.rows)
+    }
+
+    fn draw_help(&mut self, b: &mut Vec<u8>) {
+        b.extend_from_slice(b"\x1b[?2026h\x1b[?25l\x1b[0m");
+        self.blank(b);
+        self.help_top = self.help_top.min(self.help_max());
+        let lines = self.help_lines();
+        for (y, cs) in lines
+            .into_iter()
+            .skip(self.help_top)
+            .take(self.rows)
+            .enumerate()
+        {
             let _ = write!(b, "\x1b[{};1H", y + 1);
             self.write_line(
                 b,
@@ -1375,7 +1486,7 @@ impl Pager {
 
     /// Handles a key in the file list and reports whether to quit.
     fn list_key(&mut self, k: KeyInput, sel: usize, b: &mut Vec<u8>) -> bool {
-        let Some(act) = keys::dispatch(&mut self.keys.list, k) else {
+        let Some(act) = keys::dispatch(&mut self.keys.list.map, k) else {
             return false;
         };
         let last = self.files.len() - 1;
@@ -1429,7 +1540,8 @@ impl Pager {
         let fill = ln.fill_w.min(w).saturating_sub(used);
         if ln.fill && fill > 0 {
             let code = Style {
-                code: true,
+                code: !ln.band,
+                band: ln.band,
                 ..Style::default()
             };
             self.sgr(b, &cur, &code);
@@ -1450,7 +1562,7 @@ impl Pager {
             (to.italic, ";3"),
             (to.under, ";4"),
             (to.strike, ";9"),
-            (to.mark, ";7"),
+            (to.mark || to.cursor, ";7"),
             (to.hidden, ";8"),
             (to.line && !(self.gfx.fg_ok && self.gfx.bg_ok), ";2"),
             (to.found == 1, ";30;43"),
@@ -1472,6 +1584,25 @@ impl Pager {
                 8..16 => write!(b, ";{}", 90 + i - 8),
                 _ => write!(b, ";38;5;{i}"),
             };
+        }
+        if (to.band || to.hilite) && !to.code {
+            let bg = self.gfx.bg;
+            if self.gfx.bg_ok {
+                // Highlighter yellow over the background; a band is a darker
+                // shade of it, so it reads as the passage's note.
+                let d = dark(bg);
+                let (ink, p) = match (to.hilite, d) {
+                    (true, true) => (self.highlight, 34),
+                    (true, false) => (self.highlight, 60),
+                    (false, _) => (self.band, 30),
+                };
+                let m = |k: usize| (bg[k] as u32 * (100 - p) + ink[k] as u32 * p + 50) / 100;
+                let _ = write!(b, ";48;2;{};{};{}", m(0), m(1), m(2));
+            } else if to.hilite {
+                b.extend_from_slice(b";30;103");
+            } else {
+                b.extend_from_slice(b";100");
+            }
         }
         if to.code {
             let bg = self.gfx.bg;
@@ -1746,6 +1877,18 @@ impl Pager {
                     }
                 }
             }
+            0 if !m.release && self.edit.is_some() => {
+                // A press outside the band being written saves it.
+                let pos = self.position(m);
+                let k = self.edit.as_ref().map(|e| e.note);
+                if !self
+                    .bands
+                    .iter()
+                    .any(|&(s, n, j)| Some(j) == k && (s..s + n).contains(&pos.0))
+                {
+                    self.finish_edit(true);
+                }
+            }
             0 if !m.release => {
                 self.message.clear();
                 let pos = self.position(m);
@@ -1793,7 +1936,16 @@ impl Pager {
             0 if self.dragging => {
                 self.dragging = false;
                 if self.picked().is_none() {
-                    self.sel = None; // a click
+                    // A click; on a comment, it edits the comment.
+                    let line = self.sel.map(|s| s.0.0);
+                    self.sel = None;
+                    if let Some(&(_, _, k)) = self
+                        .bands
+                        .iter()
+                        .find(|&&(s, n, _)| line.is_some_and(|l| (s..s + n).contains(&l)))
+                    {
+                        self.edit_note(k);
+                    }
                     return false;
                 }
                 self.copy(b);
@@ -1899,12 +2051,32 @@ impl Pager {
     /// Handles a key press and reports whether to quit.
     fn key(&mut self, k: KeyInput, b: &mut Vec<u8>) -> bool {
         if self.help {
+            // Scroll keys scroll a help taller than the pane.
+            let step = match keys::dispatch(&mut self.keys.page.map, k) {
+                Some(Act::Down) => 1,
+                Some(Act::Up) => -1,
+                Some(Act::PageDown | Act::HalfDown) => self.rows as isize / 2,
+                Some(Act::PageUp | Act::HalfUp) => -(self.rows as isize / 2),
+                _ => 0,
+            };
+            if step != 0 && self.help_max() > 0 {
+                self.help_top = self
+                    .help_top
+                    .saturating_add_signed(step)
+                    .min(self.help_max());
+                return false;
+            }
             self.help = false;
+            self.help_top = 0;
             self.drawn_top = None;
             self.blank(b);
             return false;
         }
         self.message.clear();
+        if self.edit.is_some() {
+            self.edit_key(k);
+            return false;
+        }
         if let Some(sel) = self.list {
             return self.list_key(k, sel, b);
         }
@@ -1931,15 +2103,15 @@ impl Pager {
         }
         if let Key::Char(c) = k.key()
             && k.mods() == Mods::NONE
-            && !self.keys.page.is_ongoing()
+            && !self.keys.page.map.is_ongoing()
             && let Some(d) = c.to_digit(10)
             && (d > 0 || self.count.is_some())
         {
             self.count = Some((self.count.unwrap_or(0) * 10 + d as usize).min(99_999));
             return false;
         }
-        let Some(act) = keys::dispatch(&mut self.keys.page, k) else {
-            if !self.keys.page.is_ongoing() {
+        let Some(act) = keys::dispatch(&mut self.keys.page.map, k) else {
+            if !self.keys.page.map.is_ongoing() {
                 self.count = None;
             }
             return false;
@@ -2001,10 +2173,389 @@ impl Pager {
             }
             Act::Close => return self.close(self.cur, b),
             Act::Pop => return self.pop(self.cur, b),
+            Act::Annotate => self.annotate(),
+            Act::Notes => self.toggle_notes(),
+            Act::Send => self.send_notes(),
             _ => {}
         }
         self.clamp();
         false
+    }
+}
+
+/// Comments: bands under the text they are about, until sent.
+impl Pager {
+    /// Lays the comment bands into the page and finds the commented text.
+    fn apply_notes(&mut self) {
+        let mut doc = self.base.clone();
+        self.bands.clear();
+        self.noted.clear();
+        if !self.notes.is_empty() {
+            let starts = if self.source {
+                block_starts(&self.src)
+            } else {
+                Vec::new()
+            };
+            let (base, source) = (&self.base, self.source);
+            let block_of = |i: usize| {
+                let src = base.lines.get(i).map_or(0, |l| l.src);
+                if source {
+                    starts.iter().rposition(|&s| s <= src).unwrap_or(0)
+                } else {
+                    src
+                }
+            };
+            let spots: Vec<_> = self
+                .notes
+                .iter()
+                .map(|n| notes::locate(base, n, &block_of))
+                .collect();
+            let editing = self.edit.as_ref().map(|e| e.note);
+            let hint = self.edit_hint();
+            let mut ins = Vec::new();
+            let mut which = Vec::new();
+            for (k, spot) in spots.iter().enumerate() {
+                if !self.show_notes && editing != Some(k) {
+                    continue;
+                }
+                let (text, cursor) = match &self.edit {
+                    Some(e) if e.note == k => (e.buf.as_str(), Some(e.at)),
+                    _ => (self.notes[k].text.as_str(), None),
+                };
+                let src = base.lines.get(spot.after).map_or(0, |l| l.src);
+                ins.push((
+                    spot.after,
+                    notes::band(text, self.cols.max(1), cursor, src, &hint),
+                ));
+                which.push(k);
+            }
+            let lens: Vec<usize> = ins.iter().map(|(_, l)| l.len()).collect();
+            let (starts, shift) = notes::insert(&mut doc, ins);
+            let mv = |l: usize| shift.get(l).copied().unwrap_or(l);
+            self.bands = which
+                .iter()
+                .enumerate()
+                .map(|(j, &k)| (starts[j], lens[j], k))
+                .collect();
+            self.noted = spots
+                .iter()
+                .filter_map(|s| s.quote)
+                .map(|(a, e)| ((mv(a.0), a.1), (mv(e.0), e.1)))
+                .collect();
+        }
+        self.doc = doc;
+    }
+
+    /// How the page key for `act` is shown, for messages.
+    fn key_for(&self, act: Act) -> String {
+        self.keys
+            .page
+            .first(act)
+            .unwrap_or_else(|| "its key".into())
+    }
+
+    /// The hint in an empty band, with the keys in force.
+    fn edit_hint(&self) -> String {
+        let k = |a| self.keys.edit.first(a);
+        let mut parts = Vec::new();
+        for (a, what) in [
+            (Act::Save, "saves"),
+            (Act::Newline, "starts a line"),
+            (Act::Cancel, "cancels"),
+        ] {
+            if let Some(key) = k(a) {
+                parts.push(format!("{key} {what}"));
+            }
+        }
+        format!(" Your comment. {}.", parts.join(", "))
+    }
+
+    /// The Markdown block of page line `i`, in either view.
+    fn block_at(&self, i: usize) -> usize {
+        let src = self.doc.lines.get(i).map_or(0, |l| l.src);
+        if self.source {
+            block_starts(&self.src)
+                .iter()
+                .rposition(|&s| s <= src)
+                .unwrap_or(0)
+        } else {
+            src
+        }
+    }
+
+    /// Opens a band under the selection for a new comment.
+    fn annotate(&mut self) {
+        let Some(p) = self.picked() else {
+            self.message = format!(
+                "select some text, then press {} to comment on it",
+                self.key_for(Act::Annotate)
+            );
+            return;
+        };
+        let quote = self.selected_text();
+        if quote.trim().is_empty() {
+            self.message = "nothing to comment on there".into();
+            return;
+        }
+        let end = match p {
+            Picked::Flow(_, e) | Picked::Cell { e, .. } => e.0,
+            Picked::Cells { t, rows, .. } => {
+                let tb = &self.doc.tables[t];
+                tb.line + tb.rows[rows.1].0
+            }
+        };
+        let block = self.block_at(end);
+        self.notes.push(Note {
+            quote,
+            text: String::new(),
+            block,
+        });
+        self.sel = None;
+        self.block = None;
+        self.edit = Some(Edit {
+            note: self.notes.len() - 1,
+            buf: String::new(),
+            at: 0,
+            new: true,
+        });
+        self.apply_notes();
+        self.reveal_edit();
+    }
+
+    /// Edits note `k` again.
+    fn edit_note(&mut self, k: usize) {
+        let buf = self.notes[k].text.clone();
+        let at = buf.chars().count();
+        self.edit = Some(Edit {
+            note: k,
+            buf,
+            at,
+            new: false,
+        });
+        self.apply_notes();
+        self.reveal_edit();
+    }
+
+    /// Scrolls the band being edited into view.
+    fn reveal_edit(&mut self) {
+        let Some(k) = self.edit.as_ref().map(|e| e.note) else {
+            return;
+        };
+        if let Some(&(start, len, _)) = self.bands.iter().find(|b| b.2 == k) {
+            let last = start + len - 1;
+            if last >= self.top + self.body() {
+                self.top = last + 1 - self.body();
+            }
+            if start < self.top {
+                self.top = start;
+            }
+        }
+    }
+
+    /// Saves or drops the comment being written. An empty one is dropped.
+    fn finish_edit(&mut self, save: bool) {
+        let Some(e) = self.edit.take() else {
+            return;
+        };
+        let text = e.buf.trim_end().to_string();
+        if (save && text.trim().is_empty()) || (!save && e.new) {
+            self.notes.remove(e.note);
+        } else if save {
+            self.notes[e.note].text = text;
+            let n = self.all_notes();
+            self.message = format!(
+                "{n} comment{} ready; {} pastes {} into the agent's pane",
+                if n == 1 { "" } else { "s" },
+                self.key_for(Act::Send),
+                if n == 1 { "it" } else { "them" }
+            );
+        }
+        self.apply_notes();
+    }
+
+    /// Comments in every open file.
+    fn all_notes(&self) -> usize {
+        self.notes.len() + self.files.iter().map(|e| e.notes.len()).sum::<usize>()
+    }
+
+    /// Handles a key while a comment is being written.
+    fn edit_key(&mut self, k: KeyInput) {
+        let act = if self.pasting && k.key() == Key::Enter {
+            Some(Act::Newline)
+        } else {
+            keys::dispatch(&mut self.keys.edit.map, k)
+        };
+        let Some(e) = self.edit.as_mut() else {
+            return;
+        };
+        let byte = |s: &str, at: usize| s.char_indices().nth(at).map_or(s.len(), |(b, _)| b);
+        let chars: Vec<char> = e.buf.chars().collect();
+        match act {
+            Some(Act::Save) => return self.finish_edit(true),
+            Some(Act::Cancel) => return self.finish_edit(false),
+            Some(Act::Newline) => {
+                e.buf.insert(byte(&e.buf, e.at), '\n');
+                e.at += 1;
+            }
+            Some(Act::Left) => e.at = e.at.saturating_sub(1),
+            Some(Act::Right) => e.at = (e.at + 1).min(chars.len()),
+            Some(Act::LineStart) => {
+                e.at = chars[..e.at]
+                    .iter()
+                    .rposition(|&c| c == '\n')
+                    .map_or(0, |p| p + 1);
+            }
+            Some(Act::LineEnd) => {
+                e.at = chars[e.at..]
+                    .iter()
+                    .position(|&c| c == '\n')
+                    .map_or(chars.len(), |p| e.at + p);
+            }
+            Some(Act::DeleteBack) if e.at > 0 => {
+                e.at -= 1;
+                e.buf.remove(byte(&e.buf, e.at));
+            }
+            Some(Act::DeleteFwd) if e.at < chars.len() => {
+                e.buf.remove(byte(&e.buf, e.at));
+            }
+            Some(_) => {}
+            None => {
+                if let Key::Char(c) = k.key()
+                    && !k.mods().intersects(Mods::CTRL | Mods::ALT | Mods::SUPER)
+                {
+                    e.buf.insert(byte(&e.buf, e.at), c);
+                    e.at += 1;
+                }
+            }
+        }
+        self.apply_notes();
+        self.reveal_edit();
+    }
+
+    /// Shows or hides the bands; commented text stays tinted.
+    fn toggle_notes(&mut self) {
+        self.show_notes = !self.show_notes;
+        self.apply_notes();
+        let n = self.all_notes();
+        let (add, show) = (self.key_for(Act::Annotate), self.key_for(Act::Notes));
+        self.message = match (n, self.show_notes) {
+            (0, _) => format!("no comments yet: select text and press {add}"),
+            (_, true) => "comments shown".into(),
+            (_, false) => format!(
+                "{n} comment{} hidden; {show} shows them",
+                if n == 1 { "" } else { "s" }
+            ),
+        };
+    }
+
+    /// Pastes every open file's comments into the pane that showed the
+    /// file, without submitting, and forgets them.
+    fn send_notes(&mut self) {
+        if self.edit.is_some() {
+            return;
+        }
+        // (file index, label, source, opener, notes)
+        let mut files: Vec<Outgoing> = Vec::new();
+        for (i, e) in self.files.iter().enumerate() {
+            let (src, from, notes) = if i == self.cur {
+                (
+                    self.src.as_str(),
+                    self.from.as_deref(),
+                    self.notes.as_slice(),
+                )
+            } else {
+                (e.src.as_str(), e.from.as_deref(), e.notes.as_slice())
+            };
+            if notes.is_empty() {
+                continue;
+            }
+            let label = e
+                .key
+                .as_ref()
+                .map_or(e.name.clone(), |p| p.display().to_string());
+            files.push((i, label, src, from, notes));
+        }
+        if files.is_empty() {
+            self.message = format!(
+                "no comments to send: select text and press {}",
+                self.key_for(Act::Annotate)
+            );
+            return;
+        }
+        if files.iter().any(|f| f.3.is_none()) {
+            self.message =
+                "this pane was not opened by an agent, so there is nowhere to send comments".into();
+            return;
+        }
+        let mut targets: Vec<(&str, String, Vec<usize>, usize)> = Vec::new();
+        for (i, label, src, from, notes) in &files {
+            let f = source_frag(src, 100_000);
+            let starts = block_starts(src);
+            let block_of = |l: usize| {
+                let s = f.lines.get(l).map_or(0, |ln| ln.src);
+                starts.iter().rposition(|&st| st <= s).unwrap_or(0)
+            };
+            let mut found: Vec<_> = notes
+                .iter()
+                .map(|n| {
+                    let spot = notes::locate(&f, n, &block_of);
+                    let lines = spot
+                        .quote
+                        .map(|(a, e)| (f.lines[a.0].src + 1, f.lines[e.0].src + 1));
+                    (spot.after, n, lines)
+                })
+                .collect();
+            found.sort_by_key(|x| x.0);
+            let list: Vec<_> = found.iter().map(|(_, n, l)| (*n, *l)).collect();
+            let text = notes::prompt(label, &list);
+            let to = from.expect("checked above");
+            match targets.iter_mut().find(|t| t.0 == to) {
+                Some(t) => {
+                    t.1.push('\n');
+                    t.1.push_str(&text);
+                    t.2.push(*i);
+                    t.3 += notes.len();
+                }
+                None => targets.push((to, text, vec![*i], notes.len())),
+            }
+        }
+        let mut sent = 0;
+        let mut done = Vec::new();
+        let mut failed = None;
+        for (to, text, idx, n) in &targets {
+            let ok = std::process::Command::new("rex")
+                .args(["block", "send", "-b", to, "--", text])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                sent += n;
+                done.extend(idx.iter().copied());
+                let _ = std::process::Command::new("rex")
+                    .args(["block", "focus", to])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            } else {
+                failed = Some(to.to_string());
+            }
+        }
+        for i in done {
+            if i == self.cur {
+                self.notes.clear();
+            } else {
+                self.files[i].notes.clear();
+            }
+        }
+        self.apply_notes();
+        self.message = match failed {
+            Some(to) => format!("could not paste into {to}; the agent's pane may be closed"),
+            None => format!(
+                "pasted {sent} comment{} into the agent's pane; review and press Enter there",
+                if sent == 1 { "" } else { "s" }
+            ),
+        };
     }
 }
 
@@ -2040,6 +2591,20 @@ fn debug(msg: &str) {
     {
         let _ = writeln!(f, "{msg}");
     }
+}
+
+/// The line with cells from column `from` to `to`, inclusive, tinted as
+/// commented text.
+fn tint(ln: &Line, from: usize, to: usize) -> Line {
+    let mut out = ln.clone();
+    let mut col = 0;
+    for c in &mut out.cells {
+        if col >= from && col <= to {
+            c.st.hilite = true;
+        }
+        col += c.w;
+    }
+    out
 }
 
 /// The line with cells from column `from` to `to`, inclusive, selected.
@@ -2164,6 +2729,7 @@ mod tests {
                 name: name.into(),
                 delete: false,
                 close: false,
+                from: None,
             }
         };
         let (a, bb, c) = (file("a.md"), file("b.md"), file("c.md"));
@@ -2430,6 +2996,93 @@ mod tests {
     }
 
     #[test]
+    fn comments_open_under_the_text_and_follow_the_view() {
+        let mut p = pager(0, vec![]);
+        p.src =
+            "First paragraph here.\n\nShip the **parser** first, then the cache.\n\nLast one.\n"
+                .into();
+        (p.rows, p.cols) = (30, 40);
+        let mut b = Vec::new();
+        p.relayout(&mut b);
+        let line = |p: &Pager, t: &str| {
+            p.doc
+                .lines
+                .iter()
+                .position(|l| l.plain().contains(t))
+                .unwrap()
+        };
+        let ship = line(&p, "Ship");
+        let m = |button, col, row, release| Mouse {
+            button,
+            col,
+            row,
+            release,
+        };
+        // Nothing selected: a only explains.
+        assert!(!p.key(press("a"), &mut b));
+        assert!(p.edit.is_none() && p.message.contains("select"));
+        p.mouse(m(0, 9, ship, false), &mut b);
+        p.mouse(m(32, 14, ship, false), &mut b);
+        p.mouse(m(0, 14, ship, true), &mut b);
+        assert!(!p.key(press("a"), &mut b));
+        assert_eq!(p.notes[0].quote, "parser");
+        assert_eq!(
+            (p.bands.len(), p.bands[0].0),
+            (1, ship + 1),
+            "a band under the line"
+        );
+        assert!(
+            p.doc.lines[ship + 1].plain().contains("Enter saves"),
+            "with a hint"
+        );
+        for k in [
+            "h",
+            "i",
+            "Shift+Enter",
+            "y",
+            "o",
+            "Left",
+            "Backspace",
+            "Enter",
+        ] {
+            assert!(!p.key(press(k), &mut b));
+        }
+        assert!(p.edit.is_none());
+        assert_eq!(p.notes[0].text, "hi\no");
+        assert_eq!(p.bands, [(ship + 1, 2, 0)]);
+        assert!(p.doc.lines[ship + 1].band && p.doc.lines[ship + 1].plain().contains("hi"));
+        assert_eq!(p.noted, [((ship, 9), (ship, 14))]);
+        assert!(p.message.contains("S pastes"));
+        // Hidden, the text closes up but stays tinted.
+        assert!(!p.key(press("C"), &mut b));
+        assert!(p.bands.is_empty() && p.noted.len() == 1);
+        assert_eq!(line(&p, "Last"), ship + 2);
+        assert!(!p.key(press("C"), &mut b));
+        // In the source view, under the source line.
+        assert!(!p.key(press("s"), &mut b));
+        let src_ship = line(&p, "**parser**");
+        assert_eq!(p.bands, [(src_ship + 1, 2, 0)]);
+        assert!(!p.key(press("s"), &mut b));
+        // Clicking the band edits it; Esc keeps the saved text.
+        p.mouse(m(0, 3, ship + 1, false), &mut b);
+        p.mouse(m(0, 3, ship + 1, true), &mut b);
+        assert_eq!(p.edit.as_ref().map(|e| e.note), Some(0));
+        assert!(!p.key(press("x"), &mut b));
+        assert!(!p.key(press("Esc"), &mut b));
+        assert_eq!(p.notes[0].text, "hi\no");
+        // Saving it empty deletes it.
+        p.edit_note(0);
+        for _ in 0..4 {
+            assert!(!p.key(press("Backspace"), &mut b));
+        }
+        assert!(!p.key(press("Enter"), &mut b));
+        assert!(p.notes.is_empty() && p.bands.is_empty() && p.noted.is_empty());
+        // Nowhere to send without an opener.
+        assert!(!p.key(press("S"), &mut b));
+        assert!(p.message.contains("no comments"));
+    }
+
+    #[test]
     fn source_toggle_keeps_place() {
         let mut p = pager(0, vec![]);
         p.src = (0..40).map(|i| format!("Paragraph {i}.\n\n")).collect();
@@ -2501,6 +3154,13 @@ mod tests {
             }
             assert_eq!(p.top, top, "{keys:?}");
         }
+        // A help taller than the pane scrolls; other keys close it.
+        let rows = p.rows;
+        p.rows = 10;
+        assert!(!p.key(press("?"), &mut b) && p.help);
+        assert!(!p.key(press("j"), &mut b) && p.help && p.help_top == 1);
+        assert!(!p.key(press("G"), &mut b) && !p.help && p.help_top == 0);
+        p.rows = rows;
         assert!(!p.key(press("?"), &mut b) && p.help);
         assert!(
             !p.key(press("q"), &mut b) && !p.help,

@@ -46,6 +46,24 @@ mog --pane path/to/doc.md        # opens a pane on the right, prints its block I
   in the tab, the file goes there.
 - `mog --dump 100 FILE` prints the plain text layout, if you need to read it.
 
+## Comments from the user
+
+The user can comment on passages in mog and paste them all into your
+prompt. They arrive as:
+
+```text
+Comments on /path/to/doc.md:
+
+> the quoted passage
+(lines 12–13)
+the user's comment
+```
+
+Treat each as feedback on that passage of the file: answer it or change
+the file, as the comment asks. The line numbers are in the Markdown
+source. "(no longer in the file)" means the text changed after the comment
+was made.
+
 ## What renders well
 
 `#`, `##` and `###` headings become large pictures, ` ```mermaid ` blocks become

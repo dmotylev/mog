@@ -81,6 +81,30 @@ some-command | mog
 
 Counts work as in vim: `5j`, `3ctrl-d`.
 
+### Comments for the agent
+
+Select some text and press `a`. A band opens under it, across the pane:
+write your comment there. `Enter` saves it, `Shift+Enter` starts a new
+line and `Esc` cancels. Comment on as many passages, in as many files, as
+you like. The commented text stays tinted, and clicking a band edits it.
+Saving a comment empty deletes it.
+
+| Key | Action |
+| --- | --- |
+| `a` | Comment on the selected text |
+| `C` | Show or hide the comment bands |
+| `S` | Paste all comments into the agent's pane |
+
+`S` pastes each file's comments into the Rex pane that showed you the
+file, without pressing Enter there, so you can add to it before sending.
+Each comment comes with the text it is about and its line numbers in the
+file. mog then forgets them. Comments stay with their text when the file
+changes, and show in the Markdown source view (`s`) too. A comment whose
+text is gone is still sent, marked as such.
+
+`Shift+Enter` needs a terminal with the Kitty keyboard protocol, as Rex
+has; elsewhere use `Alt+Enter` or `ctrl-j`.
+
 | Option | Meaning |
 | --- | --- |
 | `-t`, `--theme NAME` | Mermaid theme: `term` (default, built from the terminal's colours), `auto` (`dark` or `default` by background), or a Mermaid theme such as `forest` or `neutral` |
@@ -90,11 +114,14 @@ Counts work as in vim: `5j`, `3ctrl-d`.
 | `--new` | With `--pane`, open a pane of its own, which other files do not go to |
 | `--close FILE` | Close FILE in the mog pane of this Rex tab, leaving its other files |
 | `-c`, `--config FILE` | Settings file (default `~/.config/mog/config.toml`) |
+| `--print-config` | Print a settings file with every setting, colour and key at its default, commented out |
 | `--dump COLS` | Print the text layout and exit |
 
 ### Settings
 
-Every key is optional, and command-line options win:
+Every key is optional, and command-line options win. `mog --print-config`
+prints them all, at their defaults and commented out, to start from:
+`mog --print-config > ~/.config/mog/config.toml`.
 
 ```toml
 # ~/.config/mog/config.toml
@@ -104,7 +131,34 @@ images = true
 pane = "right"   # always open in a Rex pane; ignored outside Rex
 reuse = true     # show files in the mog pane already open in the Rex tab
 centre = true    # centre pictures, diagrams and tables; c toggles it
+
+[colours]        # [colors] works too
+highlight = "#ffd628"   # behind commented text
+band = "#aa8700"        # comment bands
+
+[keys.page]      # also [keys.list] and [keys.edit]
+send-comments = ["S", "Cmd+S"]   # Cmd+S is Cmd+Shift+s
+quit = "q"       # one key or a list; [] unbinds the action
 ```
+
+#### Keys
+
+An action named under `[keys.page]`, `[keys.list]` or `[keys.edit]` gets the
+keys given instead of its defaults; a key bound there is taken from any
+other action that had it. `?` and the hints show the keys in force. A
+mistake, such as an unknown action, is reported when mog starts.
+
+Keys use the [keybinds syntax](https://github.com/rhysd/keybinds-rs/blob/main/doc/binding_syntax.md):
+`a`, `G` (Shift+g), `Ctrl+d`, `Alt+x`, `Cmd+S`, `Shift+Enter`, `PageDown`,
+and sequences such as `g g`. Write Shift as a capital letter, or as the
+character it types (`?`), except with named keys. Cmd and Option reach mog
+only if Rex does not use the combination itself.
+
+| Mode | Actions |
+| --- | --- |
+| `page` | `down` `up` `half-down` `half-up` `page-down` `page-up` `top` `bottom` `search` `next-match` `prev-match` `clear` `source` `centre` `reload` `redraw` `list-files` `prev-file` `next-file` `close-file` `pop-out` `comment` `toggle-comments` `send-comments` `help` `quit` |
+| `list` | `down` `up` `next` `prev` `top` `bottom` `show` `close-file` `pop-out` `back` |
+| `edit` | `save` `newline` `cancel` `left` `right` `line-start` `line-end` `delete-back` `delete-forward` |
 
 ### In a Rex pane, for people and agents
 

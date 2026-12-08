@@ -101,6 +101,18 @@ fn parse_mouse(s: &str) -> Option<Mouse> {
     })
 }
 
+/// `c` typed with Shift on a US keyboard.
+fn shifted(c: char) -> char {
+    const PAIRS: &str = "1!2@3#4$5%6^7&8*9(0)-_=+[{]}\\|;:'\",<.>/?`~";
+    if c.is_ascii_lowercase() {
+        return c.to_ascii_uppercase();
+    }
+    let p: Vec<char> = PAIRS.chars().collect();
+    p.chunks(2)
+        .find(|pair| pair[0] == c)
+        .map_or(c, |pair| pair[1])
+}
+
 fn key(k: impl Into<Key>, mods: Mods) -> Option<Event> {
     Some(Event::Key(KeyInput::new(k, mods)))
 }
@@ -131,11 +143,16 @@ fn csi_key(s: &str) -> Option<Event> {
     if params.starts_with(['?', '>', '<', '=']) {
         return None; // a reply
     }
-    let mut ps = params
-        .split(';')
-        .map(|p| p.split(':').next().and_then(|n| n.parse::<u32>().ok()));
-    let first = ps.next().flatten();
-    let m = mods(ps.next().flatten());
+    let mut ps = params.split(';');
+    let (first, alt) = {
+        let mut f = ps
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .map(|n| n.parse::<u32>().ok());
+        (f.next().flatten(), f.next().flatten())
+    };
+    let m = mods(ps.next().and_then(|p| p.split(':').next()?.parse().ok()));
     let named = |k: Key| key(k, m);
     match (intro, end) {
         (_, "A") => named(Key::Up),
@@ -159,6 +176,12 @@ fn csi_key(s: &str) -> Option<Event> {
             9 => Key::Tab,
             27 => Key::Esc,
             127 => Key::Backspace,
+            // With Shift, the shifted character: from the terminal if it
+            // says, as with Kitty flag 4, or else as on a US keyboard.
+            c if m.contains(Mods::SHIFT) => Key::Char(match alt {
+                Some(a) => char::from_u32(a)?,
+                None => shifted(char::from_u32(c)?),
+            }),
             c => Key::Char(char::from_u32(c)?),
         }),
         _ => None,
@@ -328,6 +351,9 @@ mod tests {
             "\\é\x1b[?62c\x04\t\x1b[Z",
             // The Kitty keyboard protocol, a modified arrow, a reply, Alt+x.
             "\x1b[13;2u\x1b[27u\x1b[99;5u\x1b[1;5A\x1b[?0u\x1bx",
+            // Cmd, Shift on letters and on punctuation, every modifier at
+            // once, a shifted key the terminal names.
+            "\x1b[115;9u\x1b[115;10u\x1b[47;10u\x1b[106;16u\x1b[97:65;6u",
             "\x1b",
             "",
         ] {
@@ -352,6 +378,11 @@ mod tests {
                 k("Ctrl+Up"),
                 r("[?0u"),
                 k("Alt+x"),
+                k("Super+s"),
+                k("Super+S"),
+                k("Super+?"),
+                k("Ctrl+Alt+Super+J"),
+                k("Ctrl+A"),
                 k("Esc")
             ]
         );

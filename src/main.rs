@@ -9,6 +9,7 @@ mod jobs;
 mod keys;
 mod layout;
 mod mermaid;
+mod notes;
 mod pager;
 mod raster;
 mod term;
@@ -67,6 +68,11 @@ struct Cli {
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
 
+    /// Print a config file with every setting, key and colour at its
+    /// default, commented out, and exit
+    #[arg(long)]
+    print_config: bool,
+
     /// Print the text layout at COLS columns and exit
     #[arg(long, value_name = "COLS")]
     dump: Option<usize>,
@@ -112,6 +118,10 @@ const SKILL: &str = include_str!("../skills/mog/SKILL.md");
 fn run(cli: Cli) -> Result<(), String> {
     if cli.skill {
         print!("{SKILL}");
+        return Ok(());
+    }
+    if cli.print_config {
+        print!("{}", config::sample());
         return Ok(());
     }
     if cli.close {
@@ -215,6 +225,14 @@ fn run(cli: Cli) -> Result<(), String> {
     let mut gfx = Gfx::new(heads, jobs, dir, theme, images);
     gfx.centre = cfg.centre.unwrap_or(true);
     let mut pager = Pager::new(name, key, load, src, gfx);
+    pager.from = std::env::var("MOG_FROM").ok();
+    pager.keys = keys::Keys::new(&cfg.keys)?;
+    if let Some(c) = &cfg.colours.highlight {
+        pager.highlight = config::hex(c)?;
+    }
+    if let Some(c) = &cfg.colours.band {
+        pager.band = config::hex(c)?;
+    }
     if let Some(p) = cli.file.as_ref().filter(|_| !stdin && !cli.delete_file) {
         pager.watch(p.clone());
     }
@@ -279,6 +297,7 @@ fn open_pane(
             name: name.clone(),
             delete: temp,
             close: false,
+            from: std::env::var("REX_BLOCK").ok(),
         };
         if let Some(block) = reuse_pane(&req) {
             let _ = rex(&["block".into(), "focus".into(), block.clone().into()]);
@@ -376,6 +395,7 @@ fn close_file(cli: &Cli) -> Result<(), String> {
         name: String::new(),
         delete: false,
         close: true,
+        from: None,
     };
     let closed = tab_panes()
         .into_iter()
@@ -443,6 +463,10 @@ fn spawn_pane(
     }
     if std::env::var_os("MOG_LOG").is_some() {
         args.extend(["--env".into(), "MOG_LOG".into()]);
+    }
+    // The pane that asked, so comments on the file can go back to it.
+    if let Ok(from) = std::env::var("REX_BLOCK") {
+        args.extend(["--env".into(), format!("MOG_FROM={from}").into()]);
     }
     args.extend([
         "--json".into(),
