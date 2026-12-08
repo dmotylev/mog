@@ -351,6 +351,8 @@ fn options() -> Options<'static> {
     o.extension.table = true;
     o.extension.autolink = true;
     o.extension.tasklist = true;
+    // YAML front matter, as skills and static sites have.
+    o.extension.front_matter_delimiter = Some("---".into());
     // Any character between the brackets, for alternate checkboxes.
     o.parse.relaxed_tasklist_matching = true;
     o
@@ -459,6 +461,47 @@ impl Layouter<'_> {
                     }
                 }
                 code_frag(&cb.literal, lang, w)
+            }
+            // Front matter is the file's settings, not its text: shown as
+            // the YAML it is, without its --- lines.
+            NodeValue::FrontMatter(fm) => {
+                let mut lines: Vec<&str> = fm.trim_end().lines().collect();
+                if lines.first().is_some_and(|l| l.trim() == "---") {
+                    lines.remove(0);
+                }
+                if lines.last().is_some_and(|l| l.trim() == "---") {
+                    lines.pop();
+                }
+                let mut body = lines.join("\n");
+                body.push('\n');
+                // Its values are mostly prose: wrapped at words, under
+                // their line's indent and two more.
+                let mut f = Frag::default();
+                for ln in code_frag(&body, "yaml", usize::MAX).lines {
+                    let indent = ln.cells.iter().take_while(|c| c.s == " ").count();
+                    let hang = (indent + 2).min(w / 2);
+                    let pad = |n: usize| {
+                        cells(
+                            &" ".repeat(n),
+                            &Style {
+                                code: true,
+                                ..Style::default()
+                            },
+                        )
+                    };
+                    let rows = wrap(&ln.cells[indent..], w.saturating_sub(hang).max(1));
+                    for (k, row) in rows.into_iter().enumerate() {
+                        let mut cs = pad(if k == 0 { indent } else { hang });
+                        cs.extend(row);
+                        f.lines.push(Line {
+                            cells: cs,
+                            fill: true,
+                            fill_w: w,
+                            ..Line::default()
+                        });
+                    }
+                }
+                f
             }
             NodeValue::HtmlBlock(h) => {
                 let mut f = Frag::default();
@@ -920,6 +963,22 @@ mod tests {
                 c == '\n' || !(c < '\u{20}' || ('\u{7f}'..'\u{a0}').contains(&c)),
                 "control {c:?} leaked"
             );
+        }
+    }
+
+    #[test]
+    fn front_matter_is_yaml() {
+        let src = "---\nname: mog\ndescription: one two three four five six seven\n---\n\n# Hi\n";
+        let f = layout(src, 24);
+        let text: Vec<String> = f.lines.iter().map(|l| l.plain()).collect();
+        assert_eq!(text[0], "name: mog", "{text:?}");
+        assert_eq!(text[1], "description: one two");
+        assert!(text[2].starts_with("  three"), "{text:?}");
+        assert!(f.lines[..4].iter().all(|l| l.fill), "shaded as code");
+        assert!(!text.iter().any(|t| t.contains("---")));
+        assert!(text.iter().any(|t| t == "Hi"), "the heading after it");
+        for ln in &f.lines {
+            assert!(width(&ln.cells) <= 24, "{:?}", ln.plain());
         }
     }
 
