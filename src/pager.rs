@@ -1437,6 +1437,31 @@ impl Pager {
         self.clamp();
     }
 
+    /// A long table's header, kept at the top of the view while its rows
+    /// scroll under it: its first line and how many, the rule under it
+    /// included. Only while the header is partly gone and rows still show
+    /// below it.
+    fn pinned(&self) -> Option<(usize, usize)> {
+        let t = self
+            .doc
+            .tables
+            .iter()
+            .find(|t| (t.line..t.line + t.lines).contains(&self.top))?;
+        let &(r, h) = t.rows.first()?;
+        let (first, n) = (t.line + r, h + 1);
+        // The last row's last line, above the bottom rule.
+        let last = t.line + t.lines.checked_sub(2)?;
+        (self.top > first && last >= self.top + n && n < self.body()).then_some((first, n))
+    }
+
+    /// The document line on screen row `y`.
+    fn line_at(&self, y: usize) -> usize {
+        match self.pinned() {
+            Some((first, n)) if y < n => first + y,
+            _ => self.top + y,
+        }
+    }
+
     fn visible(&self, p: &Placed) -> bool {
         p.line < self.top + self.body() && p.line + p.rows > self.top
     }
@@ -1465,7 +1490,7 @@ impl Pager {
         self.drawn_top = Some(self.top);
         for y in 0..self.rows {
             let _ = write!(b, "\x1b[{};1H\x1b[0m\x1b[K", y + 1);
-            let i = self.top + y;
+            let i = self.line_at(y);
             if y >= self.body() || i >= self.doc.lines.len() {
                 continue;
             }
@@ -1544,7 +1569,7 @@ impl Pager {
         self.draw_bottom(b);
         // The cursor rests on the current match, as in vim.
         if let Some((line, col)) = self.matched.filter(|_| self.hl && !self.typing)
-            && line >= self.top
+            && line >= self.top + self.pinned().map_or(0, |p| p.1)
             && line < self.top + self.body()
             && !self.in_picture(line)
         {
@@ -2147,7 +2172,9 @@ impl Pager {
             let Some(c) = pick else { continue };
             self.matched = Some((i, c));
             self.hl = true;
-            if i < self.top || i >= self.top + self.body() {
+            // Under a pinned header counts as out of view.
+            let pin = self.pinned().map_or(0, |p| p.1);
+            if i < self.top + pin || i >= self.top + self.body() {
                 self.top = i.saturating_sub(self.body() / 3);
                 self.clamp();
             }
@@ -2316,7 +2343,7 @@ impl Pager {
     /// The document position under a mouse report.
     fn position(&self, m: Mouse) -> (usize, usize) {
         let last = self.doc.lines.len().saturating_sub(1);
-        ((self.top + m.row).min(last), m.col)
+        (self.line_at(m.row).min(last), m.col)
     }
 
     /// Handles a mouse report and reports whether to quit.
@@ -3912,6 +3939,38 @@ mod tests {
         assert_eq!(p.selected_text(), "", "nothing to annotate");
         p.sel = Some(((0, 0), (1, 7)));
         assert_eq!(p.selected_text(), "graph LR");
+    }
+
+    #[test]
+    fn long_tables_keep_their_header_in_view() {
+        let mut p = pager(0, vec![]);
+        (p.rows, p.cols) = (8, 40);
+        let rows: String = (1..=30).map(|i| format!("| r{i} | {i} |\n")).collect();
+        p.src = format!("Intro\n\n| Name | N |\n|---|---|\n{rows}\nAfter.\n");
+        let mut b = Vec::new();
+        p.relayout(&mut b);
+        let t = p.doc.tables[0].clone();
+        let head = t.line + t.rows[0].0;
+        let text = |p: &Pager, y: usize| p.doc.lines[p.line_at(y)].plain();
+        // At the table: its header is in view anyway.
+        p.top = t.line;
+        assert_eq!(p.pinned(), None);
+        // Rows further down: the header and its rule over them.
+        p.top = t.line + 10;
+        assert_eq!(p.pinned(), Some((head, 2)));
+        assert!(text(&p, 0).contains("Name") && text(&p, 1).contains('━'));
+        assert_eq!(p.line_at(2), p.top + 2, "rows go on under it");
+        // A click on the pinned header is on the header.
+        let m = Mouse {
+            button: 0,
+            row: 0,
+            col: 2,
+            release: false,
+        };
+        assert_eq!(p.position(m).0, head);
+        // Past the table, or near its end: not pinned.
+        p.top = t.line + t.lines - 2;
+        assert_eq!(p.pinned(), None);
     }
 
     #[test]
