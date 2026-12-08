@@ -26,6 +26,8 @@ flate2 = "1.1.11"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 keybinds = { version = "0.2.0", default-features = false }
 merman = { version = "0.12.1", features = ["png", "system-fonts"] }
+# SVG pictures: merman's own resvg, already built in for diagrams.
+merman-resvg = { version = "0.50.0", default-features = false }
 rustix = { version = "1.1.6", features = ["termios", "fs", "stdio", "process"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.156"
