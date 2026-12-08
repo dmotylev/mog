@@ -276,7 +276,10 @@ on red and struck through, where it was. A changed paragraph or list item is com
 word and wrapped again. A changed table, code block, heading or diagram
 shows its old version above the new one. mog follows the file by its path,
 so it does not matter how the agent writes it: in place, or to a copy
-renamed over the old file.
+renamed over the old file. A picture file replaced under an unchanged
+link shows as changed too, and `F` flips changed pictures and diagrams to
+how they were: mog keeps a private copy of each local picture up to 8 MB
+when you read a file, in its cache, never next to your files.
 
 | Key | Action |
 | --- | --- |

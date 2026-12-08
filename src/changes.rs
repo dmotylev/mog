@@ -20,7 +20,12 @@ use crate::layout::{Cell, Frag, Line, Style, Table, wrap};
 /// $XDG_CACHE_HOME. Tests use a directory of their own.
 fn cache_dir() -> Option<PathBuf> {
     if cfg!(test) {
-        return Some(std::env::temp_dir().join(format!("mog-test-read-{}", std::process::id())));
+        // One per test, which run side by side and clear theirs.
+        let t = format!("{:?}", std::thread::current().id());
+        let t: String = t.chars().filter(char::is_ascii_digit).collect();
+        return Some(
+            std::env::temp_dir().join(format!("mog-test-read-{}-{t}", std::process::id())),
+        );
     }
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -31,8 +36,11 @@ fn cache_dir() -> Option<PathBuf> {
 
 /// Keep a read version this long after it was last saved or used.
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-/// And no more than this much in all, dropping the oldest first.
+/// And no more than this much of them in all, dropping the oldest first.
 const MAX_BYTES: u64 = 64 << 20;
+/// Copies of pictures as read have a limit of their own, so they never
+/// push out read versions.
+const MAX_PICTURE_BYTES: u64 = 128 << 20;
 const HEADER: &str = "mog read 1\n";
 
 /// FNV-1a, so the file name stays the same across builds.
@@ -63,7 +71,8 @@ pub fn load(path: &Path) -> Option<String> {
     Some(text.to_string())
 }
 
-/// Remembers `src` as the version of `path` last read.
+/// Remembers `src` as the version of `path` last read, and its pictures
+/// as they are now.
 pub fn save(path: &Path, src: &str) {
     let Some((file, key)) = entry(path) else {
         return;
@@ -75,6 +84,7 @@ pub fn save(path: &Path, src: &str) {
         return;
     }
     write_private_file(&file, &format!("{HEADER}{key}\n{src}"));
+    save_pictures(path, &file, src);
     prune(dir);
 }
 
@@ -84,10 +94,173 @@ pub fn baseline(path: Option<&Path>, src: &str) -> String {
     let Some(path) = path else {
         return src.to_string();
     };
-    load(path).unwrap_or_else(|| {
-        save(path, src);
-        src.to_string()
-    })
+    match load(path) {
+        Some(old) => {
+            // Read before pictures were remembered: as they are now.
+            if let Some((file, _)) = entry(path)
+                && !pictures_file(&file).exists()
+            {
+                save_pictures(path, &file, &old);
+            }
+            old
+        }
+        None => {
+            save(path, src);
+            src.to_string()
+        }
+    }
+}
+
+// ---------------------------------------------------------------- pictures
+//
+// A picture can change while the Markdown showing it does not. When a file
+// is read, each local picture's fingerprint is kept with it, and a copy of
+// the picture, so a changed one is shown as changed, and can be flipped to
+// how it was.
+
+/// Pictures larger than this are not kept, and their changes go unseen.
+const MAX_PICTURE: u64 = 8 << 20;
+
+/// Where the fingerprints of the pictures of read version `file` are.
+fn pictures_file(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push("-pictures");
+    PathBuf::from(name)
+}
+
+/// The files of the local pictures `src` shows, from the file at `path`.
+pub fn picture_files(path: &Path, src: &str) -> Vec<PathBuf> {
+    pictures(path, src).into_iter().map(|p| p.1).collect()
+}
+
+/// The local pictures `src` shows, from the file at `path`: each
+/// destination as written, and its file.
+fn pictures(path: &Path, src: &str) -> Vec<(String, PathBuf)> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let arena = comrak::Arena::new();
+    let root = comrak::parse_document(&arena, src, &crate::layout::options());
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for n in root.descendants() {
+        if let comrak::nodes::NodeValue::Image(l) = &n.data.borrow().value
+            && !out.iter().any(|(d, _)| *d == l.url)
+            && let Some(p) = crate::images::local_image(&l.url, dir)
+        {
+            out.push((l.url.clone(), p));
+        }
+    }
+    out
+}
+
+thread_local! {
+    /// Fingerprints by file, with the time and size they were taken at.
+    static PRINTS: std::cell::RefCell<std::collections::HashMap<PathBuf, (SystemTime, u64, u64)>> =
+        Default::default();
+}
+
+/// What a picture's bytes hash to, if it is there and not too large.
+fn fingerprint(file: &Path) -> Option<u64> {
+    let m = std::fs::metadata(file).ok()?;
+    if !m.is_file() || m.len() > MAX_PICTURE {
+        return None;
+    }
+    let when = m.modified().ok()?;
+    if let Some(fp) = PRINTS.with_borrow(|p| {
+        p.get(file)
+            .filter(|&&(w, n, _)| w == when && n == m.len())
+            .map(|e| e.2)
+    }) {
+        return Some(fp);
+    }
+    let data = std::fs::read(file).ok()?;
+    let fp = data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+        (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
+    });
+    PRINTS.with_borrow_mut(|p| p.insert(file.to_path_buf(), (when, m.len(), fp)));
+    Some(fp)
+}
+
+/// The kept copy of a picture with fingerprint `fp`, next to read versions.
+fn copy_of(dir: &Path, fp: u64, pic: &Path) -> PathBuf {
+    let ext = pic
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    dir.join(format!("p{fp:016x}{ext}"))
+}
+
+/// Keeps the fingerprints of the pictures `src` shows, and copies of them.
+fn save_pictures(path: &Path, file: &Path, src: &str) {
+    let Some(dir) = file.parent() else {
+        return;
+    };
+    let mut list = String::new();
+    for (dest, pic) in pictures(path, src) {
+        let Some(fp) = fingerprint(&pic) else {
+            continue;
+        };
+        let copy = copy_of(dir, fp, &pic);
+        if copy.exists() {
+            touch(&copy);
+        } else {
+            let Ok(data) = std::fs::read(&pic) else {
+                continue;
+            };
+            let tmp = copy.with_extension("tmp");
+            if write_private_bytes(&tmp, &data).is_err() || std::fs::rename(&tmp, &copy).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                continue;
+            }
+        }
+        list.push_str(&format!("{fp:016x}\t{dest}\n"));
+    }
+    write_private_file(&pictures_file(file), &list);
+}
+
+/// Marks `file` as used, so it is kept longer: at most once a day, as a
+/// picture's time is part of what it is cached by, and a new time would
+/// load it again.
+fn touch(file: &Path) {
+    let day = Duration::from_secs(24 * 60 * 60);
+    let fresh = std::fs::metadata(file)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().unwrap_or_default() < day);
+    if !fresh && let Ok(f) = std::fs::File::options().append(true).open(file) {
+        let _ = f.set_modified(SystemTime::now());
+    }
+}
+
+/// `old`, the version of `path` last read, with each picture changed since
+/// shown from its copy, as it was. So the block showing it differs, and is
+/// shown as changed.
+pub fn as_read(path: &Path, old: &str) -> String {
+    let Some((file, _)) = entry(path) else {
+        return old.to_string();
+    };
+    let Ok(list) = std::fs::read_to_string(pictures_file(&file)) else {
+        return old.to_string();
+    };
+    touch(&pictures_file(&file));
+    let dir = file.parent().unwrap_or(Path::new("."));
+    let here = path.parent().unwrap_or(Path::new("."));
+    let mut out = old.to_string();
+    for (fp, dest) in list.lines().filter_map(|l| l.split_once('\t')) {
+        let Ok(fp) = u64::from_str_radix(fp, 16) else {
+            continue;
+        };
+        let Some(pic) = crate::images::local_image(dest, here) else {
+            continue;
+        };
+        if fingerprint(&pic) == Some(fp) {
+            continue;
+        }
+        let copy = copy_of(dir, fp, &pic);
+        if !copy.exists() {
+            continue;
+        }
+        touch(&copy);
+        out = out.replace(&format!("]({dest}"), &format!("](<{}>", copy.display()));
+    }
+    out
 }
 
 /// Writes `data` to `file`, readable only by you, replacing it whole.
@@ -114,12 +287,16 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 fn write_private(file: &Path, data: &str) -> std::io::Result<()> {
+    write_private_bytes(file, data.as_bytes())
+}
+
+fn write_private_bytes(file: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut o = std::fs::File::options();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    o.open(file)?.write_all(data.as_bytes())
+    o.open(file)?.write_all(data)
 }
 
 /// Drops versions unused for 30 days, then the oldest past the size limit.
@@ -139,13 +316,20 @@ fn prune(dir: &Path) {
         }
     }
     kept.sort();
-    let mut total: u64 = kept.iter().map(|k| k.1).sum();
-    for (_, len, p) in kept {
-        if total <= MAX_BYTES {
-            break;
+    let (pictures, versions): (Vec<_>, Vec<_>) = kept.into_iter().partition(|k| {
+        k.2.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('p'))
+    });
+    for (kept, max) in [(versions, MAX_BYTES), (pictures, MAX_PICTURE_BYTES)] {
+        let mut total: u64 = kept.iter().map(|k| k.1).sum();
+        for (_, len, p) in kept {
+            if total <= max {
+                break;
+            }
+            let _ = std::fs::remove_file(p);
+            total -= len;
         }
-        let _ = std::fs::remove_file(p);
-        total -= len;
     }
 }
 
@@ -701,9 +885,9 @@ fn flip_line(col: usize, centred: bool, w: usize, src: usize, pics: &Pics) -> Li
                 "as it was when you last read it · {} shows it now",
                 pics.key
             ),
+            // Red as removed text, not struck through: nothing is gone.
             Style {
-                dim: true,
-                italic: true,
+                was: true,
                 ..Style::default()
             },
         )
@@ -913,6 +1097,19 @@ pub fn mark(
                     out.push(flip_line(col, centred, w, j, pics));
                     if pics.before {
                         let mut o = (pics.lay)(&old_units[*oi]);
+                        // Laid out alone, it lacks the space after it on
+                        // the page: as much as after the new one.
+                        let below = |len: usize, ims: &[&crate::layout::Placed]| {
+                            len - ims
+                                .iter()
+                                .map(|p| p.line + p.rows)
+                                .max()
+                                .unwrap_or(len)
+                                .min(len)
+                        };
+                        let want = below(r.end, &here);
+                        let had = below(o.lines.len(), &o.images.iter().collect::<Vec<_>>());
+                        o.lines.extend((had..want).map(|_| Line::default()));
                         let at = out.len();
                         shift[r.clone()].fill(at);
                         gone.push(r.clone());
@@ -1142,6 +1339,41 @@ mod tests {
     }
 
     #[test]
+    fn pictures_are_remembered_as_read() {
+        let dir = std::env::temp_dir().join(format!("mog-test-pics-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let md = dir.join("a.md");
+        let src = "Intro\n\n![cat](p.png)\n";
+        std::fs::write(&md, src).unwrap();
+        std::fs::write(dir.join("p.png"), "one").unwrap();
+        save(&md, src);
+        assert_eq!(as_read(&md, src), src, "unchanged");
+        // Replaced: the version read shows the copy kept of it.
+        std::fs::write(dir.join("p.png"), "a new one").unwrap();
+        let read = as_read(&md, src);
+        let copy = read
+            .split("](<")
+            .nth(1)
+            .and_then(|r| r.split('>').next())
+            .expect("points to a copy");
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "one");
+        assert!(
+            !copy.starts_with(dir.to_str().unwrap()),
+            "not next to the file"
+        );
+        // Read again: the new one is what was read.
+        save(&md, src);
+        assert_eq!(as_read(&md, src), src);
+        // A file read before pictures were remembered gets them now.
+        let (file, _) = entry(&md).unwrap();
+        std::fs::remove_file(pictures_file(&file)).unwrap();
+        assert_eq!(baseline(Some(&md), src), src);
+        assert!(pictures_file(&file).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(cache_dir().unwrap());
+    }
+
+    #[test]
     fn changed_pictures_flip() {
         use crate::layout::Hooks;
         use crate::raster::Img;
@@ -1172,7 +1404,10 @@ mod tests {
             }
             .layout(40)
         };
-        let (old, new) = ("Intro\n\n![a](o.png)\n", "Intro\n\n![a](new.png)\n");
+        let (old, new) = (
+            "Intro\n\n![a](o.png)\n\nAfter.\n",
+            "Intro\n\n![a](new.png)\n\nAfter.\n",
+        );
         let flip = |before: bool| {
             let mut f = drawn(new);
             let mut lay = |s: &str| drawn(s);
@@ -1205,10 +1440,14 @@ mod tests {
         assert_eq!(f.images.len(), 1);
         assert_eq!((f.images[0].img.id, f.images[0].line), (7, l + 1));
         assert!(!f.lines.iter().flat_map(|l| &l.cells).any(|c| c.st.removed));
+        let after = |f: &Frag| f.lines.iter().position(|l| l.plain() == "After.");
+        let now = after(&f);
         // As it was: the old picture in its place.
         let (f, _) = flip(true);
+        assert_eq!(after(&f), now, "the same size: what follows stays put");
         let l = f.lines.iter().position(|l| l.flip).unwrap();
         assert!(f.lines[l].plain().contains("as it was"));
+        assert!(f.lines[l].cells.iter().any(|c| c.st.was && !c.st.removed));
         assert_eq!(f.images.len(), 1);
         assert_eq!((f.images[0].img.id, f.images[0].line), (5, l + 1));
     }
