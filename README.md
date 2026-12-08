@@ -271,7 +271,9 @@ edits a document you are reading, or one you read yesterday, the page shows
 what changed since then, as diffs show it: new text on green, removed text
 on red and struck through, where it was. A changed paragraph or list item is compared word by
 word and wrapped again. A changed table, code block, heading or diagram
-shows its old version above the new one.
+shows its old version above the new one. mog follows the file by its path,
+so it does not matter how the agent writes it: in place, or to a copy
+renamed over the old file.
 
 | Key | Action |
 | --- | --- |
