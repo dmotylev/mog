@@ -2415,6 +2415,10 @@ impl Pager {
         let mut pictures = HashSet::new();
         let mut rows = HashSet::new();
         for i in s.0..=e.0 {
+            // mog's own line above a changed picture is not the file's.
+            if self.doc.lines[i].flip {
+                continue;
+            }
             // Table rows come whole, as tab-separated cells; rules not at all.
             if let Some((t, tb)) = self
                 .doc
@@ -3830,6 +3834,25 @@ mod tests {
         // From outside the table, rows come whole and rules are left out.
         let got = copied(&mut p, &drag((0, t.line - 2 - top), (3, row(2))));
         assert_eq!(got.0, "Intro text.\n\nName\tQty\napple pie\t3\npear\t10");
+    }
+
+    #[test]
+    fn mogs_own_lines_are_not_selected_text() {
+        use crate::layout::cells;
+        let mut p = pager(0, vec![]);
+        let line = |s: &str, flip: bool| Line {
+            cells: cells(s, &Style::default()),
+            flip,
+            ..Line::default()
+        };
+        p.doc.lines = vec![
+            line("changed since you last read it", true),
+            line("graph LR", false),
+        ];
+        p.sel = Some(((0, 0), (0, 10)));
+        assert_eq!(p.selected_text(), "", "nothing to annotate");
+        p.sel = Some(((0, 0), (1, 7)));
+        assert_eq!(p.selected_text(), "graph LR");
     }
 
     #[test]
