@@ -45,21 +45,51 @@ pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot 
     // The page's letters and digits, each with the cell it came from.
     let mut hay = String::new();
     let mut at = Vec::new();
-    for (i, ln) in f.lines.iter().enumerate() {
+    // Those of line `i` between screen columns `from` and `to`.
+    let mut read = |i: usize, from: usize, to: usize| {
         let mut col = 0;
-        for c in &ln.cells {
+        for c in &f.lines[i].cells {
             // Text shown as removed since the last read is not the file's.
-            if c.st.removed {
-                col += c.w;
-                continue;
-            }
-            for ch in c.s.chars().filter(|c| c.is_alphanumeric()) {
-                for low in ch.to_lowercase() {
-                    at.push((hay.len(), i, col));
-                    hay.push(low);
+            if !c.st.removed && (from..to).contains(&col) {
+                for ch in c.s.chars().filter(|c| c.is_alphanumeric()) {
+                    for low in ch.to_lowercase() {
+                        at.push((hay.len(), i, col));
+                        hay.push(low);
+                    }
                 }
             }
             col += c.w;
+        }
+    };
+    // A table row over several lines is read cell by cell, as it is in the
+    // file, not line by line.
+    // Its first line: how many lines it takes, and the table's columns.
+    type Row<'a> = (usize, &'a [(usize, usize)]);
+    let rows: std::collections::HashMap<usize, Row> = f
+        .tables
+        .iter()
+        .flat_map(|t| {
+            t.rows
+                .iter()
+                .filter(|r| r.1 > 1)
+                .map(move |&(r, h)| (t.line + r, (h, t.cols.as_slice())))
+        })
+        .collect();
+    let mut i = 0;
+    while i < f.lines.len() {
+        match rows.get(&i) {
+            Some(&(h, cols)) => {
+                for &(a, b) in cols {
+                    for k in i..i + h {
+                        read(k, a, b);
+                    }
+                }
+                i += h;
+            }
+            None => {
+                read(i, 0, usize::MAX);
+                i += 1;
+            }
         }
     }
     let cell = |byte: usize| {
@@ -80,10 +110,35 @@ pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot 
         let last = s + hay[s..s + len].char_indices().last().map_or(0, |(k, _)| k);
         (cell(s), cell(last))
     };
+    // The stretches `len` bytes of `hay` from `s` cover, line by line, when
+    // they were read out of page order, from the cells of a table row.
+    let lines_of = |s: usize, len: usize| -> Option<Vec<Stretch>> {
+        let k = at.partition_point(|&(b, _, _)| b < s);
+        let cs: Vec<(usize, usize)> = at[k..]
+            .iter()
+            .take_while(|&&(b, _, _)| b < s + len)
+            .map(|&(_, l, c)| (l, c))
+            .collect();
+        if cs.windows(2).all(|w| w[0] <= w[1]) {
+            return None;
+        }
+        let mut by: std::collections::BTreeMap<usize, (usize, usize)> = Default::default();
+        for (l, c) in cs {
+            let e = by.entry(l).or_insert((c, c));
+            e.0 = e.0.min(c);
+            e.1 = e.1.max(c);
+        }
+        Some(by.into_iter().map(|(l, (a, b))| ((l, a), (l, b))).collect())
+    };
     let nearest = |n: &str| {
         hay.match_indices(n)
-            .map(|(s, m)| span(s, m.len()))
-            .min_by_key(|(a, _)| block_of(a.0).abs_diff(note.block))
+            .map(|(s, m)| (span(s, m.len()), lines_of(s, m.len())))
+            .min_by_key(|((a, _), _)| block_of(a.0).abs_diff(note.block))
+            .map(|(q, ls)| match ls {
+                // Out of page order: from its first line to its last.
+                Some(ls) => ((ls[0].0, ls[ls.len() - 1].1), Some(ls)),
+                None => (q, None),
+            })
     };
     // Each line of the quote in turn, as a table column is on the page.
     let pieces = || {
@@ -109,8 +164,12 @@ pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot 
             .min_by_key(|p| block_of(p[0].0.0).abs_diff(note.block))
     };
     let mut parts = Vec::new();
+    let mut keep = |(q, ls): (Stretch, Option<Vec<Stretch>>)| {
+        parts.extend(ls.into_iter().flatten());
+        q
+    };
     let found = match nearest(&needle).filter(|_| !needle.is_empty()) {
-        Some(q) => Some(q),
+        Some(q) => Some(keep(q)),
         None => match pieces() {
             Some(p) => {
                 parts = p;
@@ -119,7 +178,8 @@ pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot 
             None => tries[1..]
                 .iter()
                 .filter(|n| !n.is_empty())
-                .find_map(|n| nearest(n)),
+                .find_map(|n| nearest(n))
+                .map(keep),
         },
     };
     if parts.is_empty() {
@@ -534,6 +594,34 @@ mod tests {
         let (_, col) = find(&f, "first");
         assert_eq!(tag(&mut f, (ship, col), (ship, col + 4), "⁴", w), None);
         assert!(f.lines[ship].plain().contains("¹parser⁴first"));
+    }
+
+    #[test]
+    fn rows_over_several_lines_read_cell_by_cell() {
+        let src = "| Habit | When<br>(local time) | Means |\n|---|---|---|\n| Zoomies | 05:00 | Awake |\n";
+        let f = page(src, 60);
+        let n = note("Habit | When (local time) | Means", 0);
+        let s = locate(&f, &n, &|i| f.lines[i].src);
+        let (a, e) = s.quote.expect("found");
+        assert_eq!(
+            (a.0, e.0),
+            (1, 2),
+            "from the header's first line to its second"
+        );
+        assert_eq!(s.parts.len(), 2, "tinted line by line: {s:?}");
+        let second = f.lines[2].plain();
+        let (from, to) = (s.parts[1].0.1, s.parts[1].1.1);
+        assert_eq!(
+            second
+                .chars()
+                .skip(from)
+                .take(to + 1 - from)
+                .collect::<String>(),
+            "local time"
+        );
+        // A row on one line is found as before, in one stretch.
+        let r = locate(&f, &note("Zoomies | 05:00 | Awake", 0), &|i| f.lines[i].src);
+        assert_eq!(r.parts.len(), 1);
     }
 
     #[test]
