@@ -1,5 +1,6 @@
 //! The controlling terminal: raw mode, size, and decoding its input.
 
+use keybinds::{Key, KeyInput, Mods};
 use std::os::fd::OwnedFd;
 
 use rustix::fs::{Mode, OFlags, open};
@@ -66,10 +67,10 @@ impl Drop for Tty {
     }
 }
 
-/// A key name ("up", "ctrl-d", or the typed character) or a terminal reply.
+/// A key press, a mouse report or a terminal reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    Key(String),
+    Key(KeyInput),
     /// The body of a CSI, OSC or APC reply, with its introducer.
     Reply(String),
     Mouse(Mouse),
@@ -100,21 +101,68 @@ fn parse_mouse(s: &str) -> Option<Mouse> {
     })
 }
 
-fn key(k: &str) -> Option<Event> {
-    Some(Event::Key(k.into()))
+fn key(k: impl Into<Key>, mods: Mods) -> Option<Event> {
+    Some(Event::Key(KeyInput::new(k, mods)))
 }
 
-fn csi_key(s: &str) -> Option<&'static str> {
-    Some(match s {
-        "[A" | "OA" => "up",
-        "[B" | "OB" => "down",
-        "[H" | "OH" | "[1~" | "[7~" => "home",
-        "[F" | "OF" | "[4~" | "[8~" => "end",
-        "[5~" => "pgup",
-        "[6~" => "pgdn",
-        "[Z" => "backtab",
-        _ => return None,
-    })
+/// Modifiers from the 1-based parameter of a CSI key: 1 plus bits for
+/// Shift, Alt, Ctrl and Super.
+fn mods(p: Option<u32>) -> Mods {
+    let bits = p.unwrap_or(1).saturating_sub(1);
+    let mut m = Mods::NONE;
+    for (bit, md) in [
+        (1, Mods::SHIFT),
+        (2, Mods::ALT),
+        (4, Mods::CTRL),
+        (8, Mods::SUPER),
+    ] {
+        if bits & bit != 0 {
+            m |= md;
+        }
+    }
+    m
+}
+
+/// A key from the body of a CSI or SS3 sequence, such as `[A`, `[1;5A`,
+/// `[5~` or, from the Kitty keyboard protocol, `[13;2u`.
+fn csi_key(s: &str) -> Option<Event> {
+    let (intro, rest) = s.split_at(1);
+    let (params, end) = rest.split_at(rest.len().checked_sub(1)?);
+    if params.starts_with(['?', '>', '<', '=']) {
+        return None; // a reply
+    }
+    let mut ps = params
+        .split(';')
+        .map(|p| p.split(':').next().and_then(|n| n.parse::<u32>().ok()));
+    let first = ps.next().flatten();
+    let m = mods(ps.next().flatten());
+    let named = |k: Key| key(k, m);
+    match (intro, end) {
+        (_, "A") => named(Key::Up),
+        (_, "B") => named(Key::Down),
+        (_, "C") => named(Key::Right),
+        (_, "D") => named(Key::Left),
+        (_, "H") => named(Key::Home),
+        (_, "F") => named(Key::End),
+        ("[", "Z") => key(Key::Tab, Mods::SHIFT),
+        ("[", "~") => named(match first? {
+            1 | 7 => Key::Home,
+            2 => Key::Insert,
+            3 => Key::Delete,
+            4 | 8 => Key::End,
+            5 => Key::PageUp,
+            6 => Key::PageDown,
+            _ => return None,
+        }),
+        ("[", "u") => named(match first? {
+            13 => Key::Enter,
+            9 => Key::Tab,
+            27 => Key::Esc,
+            127 => Key::Backspace,
+            c => Key::Char(char::from_u32(c)?),
+        }),
+        _ => None,
+    }
 }
 
 /// Splits terminal input into events, keeping incomplete sequences.
@@ -138,7 +186,11 @@ impl Decoder {
                     break;
                 }
                 n = self.buf.len();
-                ev = if n == 1 { key("esc") } else { None };
+                ev = if n == 1 {
+                    key(Key::Esc, Mods::NONE)
+                } else {
+                    None
+                };
             }
             self.buf.drain(..n);
             out.extend(ev);
@@ -151,19 +203,22 @@ impl Decoder {
 fn decode(b: &[u8]) -> (Option<Event>, usize) {
     if b[0] != 0x1b {
         return match b[0] {
-            b'\r' | b'\n' => (key("enter"), 1),
-            b'\t' => (key("tab"), 1),
-            0x7f | 8 => (key("backspace"), 1),
-            c @ 1..=26 => (key(&format!("ctrl-{}", (b'a' + c - 1) as char)), 1),
+            b'\r' | b'\n' => (key(Key::Enter, Mods::NONE), 1),
+            b'\t' => (key(Key::Tab, Mods::NONE), 1),
+            0x7f | 8 => (key(Key::Backspace, Mods::NONE), 1),
+            c @ 1..=26 => (key((b'a' + c - 1) as char, Mods::CTRL), 1),
             0..0x20 => (None, 1),
             _ => {
                 let n = utf8_len(b[0]);
                 if b.len() < n {
                     return (None, 0);
                 }
-                match std::str::from_utf8(&b[..n]) {
-                    Ok(s) => (key(s), n),
-                    Err(_) => (None, 1),
+                match std::str::from_utf8(&b[..n])
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                {
+                    Some(c) => (key(c, Mods::NONE), n),
+                    None => (None, 1),
                 }
             }
         };
@@ -172,7 +227,7 @@ fn decode(b: &[u8]) -> (Option<Event>, usize) {
         return (None, 0);
     }
     match b[1] {
-        0x1b => (key("esc"), 1),
+        0x1b => (key(Key::Esc, Mods::NONE), 1),
         b'[' => {
             for i in 2..b.len() {
                 if (0x40..=0x7e).contains(&b[i]) {
@@ -181,7 +236,7 @@ fn decode(b: &[u8]) -> (Option<Event>, usize) {
                         return (Some(Event::Mouse(m)), i + 1);
                     }
                     return match csi_key(&s) {
-                        Some(k) => (key(k), i + 1),
+                        Some(k) => (Some(k), i + 1),
                         None => (Some(Event::Reply(s)), i + 1),
                     };
                 }
@@ -192,7 +247,7 @@ fn decode(b: &[u8]) -> (Option<Event>, usize) {
             if b.len() < 3 {
                 return (None, 0);
             }
-            (csi_key(&String::from_utf8_lossy(&b[1..3])).and_then(key), 3)
+            (csi_key(&String::from_utf8_lossy(&b[1..3])), 3)
         }
         b']' | b'_' | b'P' | b'X' | b'^' => {
             for i in 2..b.len() {
@@ -208,7 +263,8 @@ fn decode(b: &[u8]) -> (Option<Event>, usize) {
             }
             (None, 0)
         }
-        _ => (None, 2), // Alt+key
+        c @ 0x20..0x7f => (key(c as char, Mods::ALT), 2),
+        _ => (None, 2),
     }
 }
 
@@ -270,25 +326,33 @@ mod tests {
             "j\x1b[",
             "A\x1b]11;rgb:1616/1111/2121\x1b",
             "\\é\x1b[?62c\x04\t\x1b[Z",
+            // The Kitty keyboard protocol, a modified arrow, a reply, Alt+x.
+            "\x1b[13;2u\x1b[27u\x1b[99;5u\x1b[1;5A\x1b[?0u\x1bx",
             "\x1b",
             "",
         ] {
             got.extend(d.feed(s.as_bytes()));
         }
-        let k = |s: &str| Event::Key(s.into());
+        let k = |s: &str| Event::Key(s.parse().unwrap());
         let r = |s: &str| Event::Reply(s.into());
         assert_eq!(
             got,
             [
                 k("j"),
-                k("up"),
+                k("Up"),
                 r("]11;rgb:1616/1111/2121"),
                 k("é"),
                 r("[?62c"),
-                k("ctrl-d"),
-                k("tab"),
-                k("backtab"),
-                k("esc")
+                k("Ctrl+d"),
+                k("Tab"),
+                k("Shift+Tab"),
+                k("Shift+Enter"),
+                k("Esc"),
+                k("Ctrl+c"),
+                k("Ctrl+Up"),
+                r("[?0u"),
+                k("Alt+x"),
+                k("Esc")
             ]
         );
         assert_eq!(
@@ -329,11 +393,17 @@ mod tests {
         let mut d = Decoder::default();
         let e = "é".as_bytes();
         assert!(d.feed(&e[..1]).is_empty());
-        assert_eq!(d.feed(&e[1..]), [Event::Key("é".into())]);
+        assert_eq!(
+            d.feed(&e[1..]),
+            [Event::Key(KeyInput::new('é', Mods::NONE))]
+        );
         assert!(
             d.feed(b"\x1b").is_empty(),
             "waits for the rest of a sequence"
         );
-        assert_eq!(d.feed(b""), [Event::Key("esc".into())]);
+        assert_eq!(
+            d.feed(b""),
+            [Event::Key(KeyInput::new(Key::Esc, Mods::NONE))]
+        );
     }
 }

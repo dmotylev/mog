@@ -18,12 +18,14 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
 use crate::images::{decode_image, image_key, local_image};
 use crate::ipc::Open;
 use crate::jobs::Jobs;
+use crate::keys::{self, Act, Keys};
 use crate::layout::{
     Frag, Hooks, Layouter, Line, Placed, Style, block_starts, cells, source_frag, width,
 };
 use crate::mermaid::{self, Theme};
 use crate::raster::{Heads, Img, MERMAID_SCALE, Rgb, dark, fit, hex, scaled};
 use crate::term::{Decoder, Event, Mouse, Tty, is_da1, parse_cell_size, parse_color};
+use keybinds::{Key, KeyInput, Mods};
 
 const COLOR_QUERY: &str = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[16t";
 /// Asks whether kitty graphics work, with a 1x1 image that is never stored;
@@ -69,32 +71,6 @@ enum Picked {
 
 /// Rows above the first file in the file list.
 const LIST_HEAD: usize = 2;
-
-const HELP: &[(&str, &str)] = &[
-    ("j k ↓ ↑ Enter", "scroll a line"),
-    ("ctrl-e ctrl-y", "scroll a line"),
-    ("ctrl-d ctrl-u d u", "scroll half a page"),
-    ("ctrl-f ctrl-b f b", "scroll a page"),
-    ("Space PgDn PgUp", "scroll a page"),
-    ("gg Home", "go to the start"),
-    ("G End", "go to the end"),
-    ("/ n N", "search, next and previous match"),
-    ("drag", "select; letting go copies"),
-    ("", "in a table: one cell's text, or whole cells as TSV"),
-    ("2 clicks", "copy a table cell, or a header's column"),
-    ("3 clicks", "copy a table row"),
-    ("Esc", "clear the search highlight and selection"),
-    ("s", "switch between the page and its Markdown source"),
-    ("c", "centre pictures and tables, or align them left"),
-    ("r", "reload the file"),
-    ("ctrl-l", "redraw the screen"),
-    ("Tab", "list open files, starting at the one shown before"),
-    ("[ ]", "previous and next file"),
-    ("x", "close the file; closing the last one quits"),
-    ("o", "move the file to a pane of its own"),
-    ("?", "show this help"),
-    ("q ZZ", "quit"),
-];
 
 pub enum Msg {
     Input(Event),
@@ -396,7 +372,8 @@ pub struct Pager {
     message: String,
     help: bool,
     count: Option<usize>,
-    pending: Option<char>,
+    /// The key tables, which also hold a key sequence in progress.
+    keys: Keys,
     /// Open files in list order, and which one is shown.
     files: Vec<Entry>,
     cur: usize,
@@ -421,7 +398,7 @@ struct Screen(Arc<Tty>);
 impl Drop for Screen {
     fn drop(&mut self) {
         let _ = self.0.write(
-            b"\x1b[0m\x1b[?2026l\x1b[?25h\x1b[?2031l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l",
+            b"\x1b[0m\x1b[?2026l\x1b[?25h\x1b[<u\x1b[?2031l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l",
         );
     }
 }
@@ -466,7 +443,7 @@ impl Pager {
             message: String::new(),
             help: false,
             count: None,
-            pending: None,
+            keys: Keys::default(),
             files: vec![first],
             cur: 0,
             prev: 0,
@@ -533,7 +510,9 @@ impl Pager {
 
         // Mouse reporting: mog makes its own selection, which scrolls with
         // the text, instead of the terminal's, which stays on screen.
-        tty.write(b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2031h\x1b[2J")
+        // Kitty keyboard flag 1 tells Shift+Enter from Enter, and Esc from
+        // the start of a sequence; terminals without it ignore the request.
+        tty.write(b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2031h\x1b[>1u\x1b[2J")
             .map_err(|e| e.to_string())?;
         let screen = Screen(Arc::clone(&tty));
 
@@ -598,7 +577,7 @@ impl Pager {
             }
         }
         for k in early {
-            if self.key(&k, &mut b) {
+            if self.key(k, &mut b) {
                 return Ok(());
             }
         }
@@ -679,7 +658,7 @@ impl Pager {
     fn handle(&mut self, m: Msg, st: &mut Pending, b: &mut Vec<u8>) {
         match m {
             Msg::Input(Event::Key(k)) => {
-                st.quit |= self.key(&k, b);
+                st.quit |= self.key(k, b);
                 st.redraw = true;
             }
             Msg::Input(Event::Mouse(m)) => {
@@ -1267,7 +1246,11 @@ impl Pager {
     fn draw_help(&mut self, b: &mut Vec<u8>) {
         b.extend_from_slice(b"\x1b[?2026h\x1b[?25l\x1b[0m");
         self.blank(b);
-        let key_w = HELP
+        let rows: Vec<(String, &str)> = keys::help(keys::PAGE)
+            .into_iter()
+            .chain(keys::MOUSE.iter().map(|(k, w)| (k.to_string(), *w)))
+            .collect();
+        let key_w = rows
             .iter()
             .map(|(k, _)| cells(k, &Style::default()).len())
             .max()
@@ -1278,7 +1261,7 @@ impl Pager {
             ..Style::default()
         };
         let mut lines = vec![cells("mog keys", &accent), vec![]];
-        for (k, what) in HELP {
+        for (k, what) in &rows {
             let mut ln = cells(
                 &format!("{k:key_w$}   "),
                 &Style {
@@ -1391,22 +1374,22 @@ impl Pager {
     }
 
     /// Handles a key in the file list and reports whether to quit.
-    fn list_key(&mut self, k: &str, sel: usize, b: &mut Vec<u8>) -> bool {
-        let pending = self.pending.take();
+    fn list_key(&mut self, k: KeyInput, sel: usize, b: &mut Vec<u8>) -> bool {
+        let Some(act) = keys::dispatch(&mut self.keys.list, k) else {
+            return false;
+        };
         let last = self.files.len() - 1;
-        match k {
-            "j" | "down" | "ctrl-n" => self.list = Some((sel + 1).min(last)),
-            "k" | "up" | "ctrl-p" => self.list = Some(sel.saturating_sub(1)),
-            "g" if pending == Some('g') => self.list = Some(0),
-            "g" => self.pending = Some('g'),
-            "home" => self.list = Some(0),
-            "G" | "end" => self.list = Some(last),
-            "enter" => {
+        match act {
+            Act::Down => self.list = Some((sel + 1).min(last)),
+            Act::Up => self.list = Some(sel.saturating_sub(1)),
+            Act::Top => self.list = Some(0),
+            Act::Bottom => self.list = Some(last),
+            Act::Pick => {
                 self.close_list(b);
                 self.switch(sel, b);
             }
-            "x" | "o" => {
-                let gone = if k == "x" {
+            Act::Close | Act::Pop => {
+                let gone = if act == Act::Close {
                     self.close(sel, b)
                 } else {
                     self.pop(sel, b)
@@ -1416,9 +1399,9 @@ impl Pager {
                 }
                 self.list = Some(sel.min(self.files.len() - 1));
             }
-            "tab" => self.list = Some((sel + 1) % (last + 1)),
-            "backtab" => self.list = Some((sel + last) % (last + 1)),
-            "esc" | "q" | "ctrl-c" => self.close_list(b),
+            Act::ListNext => self.list = Some((sel + 1) % (last + 1)),
+            Act::ListPrev => self.list = Some((sel + last) % (last + 1)),
+            Act::Leave => self.close_list(b),
             _ => {}
         }
         false
@@ -1734,7 +1717,7 @@ impl Pager {
     fn mouse(&mut self, m: Mouse, b: &mut Vec<u8>) -> bool {
         if self.help {
             if !m.release {
-                self.key("esc", b);
+                self.key(KeyInput::new(Key::Esc, Mods::NONE), b);
             }
             return false;
         }
@@ -1914,7 +1897,7 @@ impl Pager {
     }
 
     /// Handles a key press and reports whether to quit.
-    fn key(&mut self, k: &str, b: &mut Vec<u8>) -> bool {
+    fn key(&mut self, k: KeyInput, b: &mut Vec<u8>) -> bool {
         if self.help {
             self.help = false;
             self.drawn_top = None;
@@ -1926,70 +1909,77 @@ impl Pager {
             return self.list_key(k, sel, b);
         }
         if self.typing {
-            match k {
-                "enter" => {
+            let plain = !k.mods().intersects(Mods::CTRL | Mods::ALT | Mods::SUPER);
+            match k.key() {
+                Key::Enter => {
                     self.typing = false;
                     self.matched = None;
                     self.search(1);
                 }
-                "esc" | "ctrl-c" => self.typing = false,
-                "backspace" => {
+                Key::Esc => self.typing = false,
+                Key::Char('c') if k.mods() == Mods::CTRL => self.typing = false,
+                Key::Backspace => {
                     if self.query.pop().is_none() {
                         self.typing = false;
                     }
                 }
-                _ if k.chars().count() == 1 => self.query.push_str(k),
+                Key::Char(c) if plain => self.query.push(c),
                 _ => {}
             }
             self.clamp();
             return false;
         }
-        if let Some(d) = k.parse::<usize>().ok().filter(|_| k.len() == 1)
+        if let Key::Char(c) = k.key()
+            && k.mods() == Mods::NONE
+            && !self.keys.page.is_ongoing()
+            && let Some(d) = c.to_digit(10)
             && (d > 0 || self.count.is_some())
         {
-            self.count = Some((self.count.unwrap_or(0) * 10 + d).min(99_999));
+            self.count = Some((self.count.unwrap_or(0) * 10 + d as usize).min(99_999));
             return false;
         }
+        let Some(act) = keys::dispatch(&mut self.keys.page, k) else {
+            if !self.keys.page.is_ongoing() {
+                self.count = None;
+            }
+            return false;
+        };
         let n = self.count.take().unwrap_or(1) as isize;
-        let pending = self.pending.take();
         let page = self.body().saturating_sub(2).max(1) as isize;
         let half = (self.body() / 2).max(1) as isize;
-        match k {
-            "q" | "ctrl-c" => return true,
-            "Z" if pending == Some('Z') => return true,
-            "g" if pending == Some('g') => self.top = 0,
-            "g" | "Z" => self.pending = k.chars().next(),
-            "j" | "down" | "enter" | "ctrl-e" | "ctrl-n" => self.scroll(n),
-            "k" | "up" | "ctrl-y" | "ctrl-p" => self.scroll(-n),
-            " " | "f" | "ctrl-f" | "pgdn" => self.scroll(n * page),
-            "b" | "ctrl-b" | "pgup" => self.scroll(-n * page),
-            "d" | "ctrl-d" => self.scroll(n * half),
-            "u" | "ctrl-u" => self.scroll(-n * half),
-            "home" => self.top = 0,
-            "G" | "end" => self.top = self.doc.lines.len(),
-            "/" => {
+        match act {
+            Act::Quit => return true,
+            Act::Down => self.scroll(n),
+            Act::Up => self.scroll(-n),
+            Act::PageDown => self.scroll(n * page),
+            Act::PageUp => self.scroll(-n * page),
+            Act::HalfDown => self.scroll(n * half),
+            Act::HalfUp => self.scroll(-n * half),
+            Act::Top => self.top = 0,
+            Act::Bottom => self.top = self.doc.lines.len(),
+            Act::Find => {
                 self.typing = true;
                 self.query.clear();
             }
-            "n" => self.search(1),
-            "N" => self.search(-1),
-            "?" => self.help = true,
-            "esc" => {
+            Act::Next => self.search(1),
+            Act::Prev => self.search(-1),
+            Act::Help => self.help = true,
+            Act::Escape => {
                 self.hl = false;
                 self.matched = None;
                 self.sel = None;
                 self.block = None;
             }
-            "ctrl-l" => self.clear(b),
-            "r" => self.reload(b),
-            "s" => self.toggle_source(b),
-            "c" => {
+            Act::Redraw => self.clear(b),
+            Act::Reload => self.reload(b),
+            Act::Source => self.toggle_source(b),
+            Act::Centre => {
                 self.gfx.centre = !self.gfx.centre;
                 self.relayout(b);
                 self.drawn_top = None;
                 self.clear(b);
             }
-            "tab" | "backtab" => {
+            Act::List => {
                 // On the file shown before, so Tab Enter goes back to it.
                 let len = self.files.len();
                 self.list = Some(if self.prev != self.cur && self.prev < len {
@@ -2000,17 +1990,17 @@ impl Pager {
                 self.sel = None;
                 self.block = None;
             }
-            "[" | "]" => {
+            Act::PrevFile | Act::NextFile => {
                 let len = self.files.len();
-                let step = if k == "]" {
+                let step = if act == Act::NextFile {
                     n as usize
                 } else {
                     len - n as usize % len
                 };
                 self.switch((self.cur + step) % len, b);
             }
-            "x" => return self.close(self.cur, b),
-            "o" => return self.pop(self.cur, b),
+            Act::Close => return self.close(self.cur, b),
+            Act::Pop => return self.pop(self.cur, b),
             _ => {}
         }
         self.clamp();
@@ -2120,6 +2110,11 @@ fn stamp(path: &std::path::Path) -> Option<(u64, SystemTime)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key, in the binding syntax.
+    fn press(s: &str) -> KeyInput {
+        s.parse().unwrap()
+    }
     use crate::raster::solid;
 
     fn pager(lines: usize, images: Vec<Placed>) -> Pager {
@@ -2198,47 +2193,47 @@ mod tests {
         assert_eq!((p.cur, p.files.len()), (0, 3));
         assert!(first(&p).starts_with("a.md line 10"), "{}", first(&p));
 
-        assert!(!p.key("]", &mut b));
+        assert!(!p.key(press("]"), &mut b));
         assert_eq!(p.cur, 1);
-        assert!(!p.key("[", &mut b));
-        assert!(!p.key("[", &mut b));
+        assert!(!p.key(press("["), &mut b));
+        assert!(!p.key(press("["), &mut b));
         assert_eq!(p.cur, 2, "wraps around");
 
         // The list opens on the file shown before; Tab and Shift-Tab move
         // round it, and Tab Enter goes back and forth between two files.
-        assert!(!p.key("tab", &mut b));
+        assert!(!p.key(press("Tab"), &mut b));
         assert_eq!(p.list, Some(0));
-        assert!(!p.key("tab", &mut b));
+        assert!(!p.key(press("Tab"), &mut b));
         assert_eq!(p.list, Some(1));
-        assert!(!p.key("backtab", &mut b));
-        assert!(!p.key("backtab", &mut b));
+        assert!(!p.key(press("Shift+Tab"), &mut b));
+        assert!(!p.key(press("Shift+Tab"), &mut b));
         assert_eq!(p.list, Some(2), "wraps around");
-        assert!(!p.key("esc", &mut b));
+        assert!(!p.key(press("Esc"), &mut b));
         assert_eq!((p.list, p.cur), (None, 2));
-        assert!(!p.key("tab", &mut b));
-        assert!(!p.key("enter", &mut b));
+        assert!(!p.key(press("Tab"), &mut b));
+        assert!(!p.key(press("Enter"), &mut b));
         assert_eq!(p.cur, 0);
-        assert!(!p.key("tab", &mut b));
-        assert!(!p.key("enter", &mut b));
+        assert!(!p.key(press("Tab"), &mut b));
+        assert!(!p.key(press("Enter"), &mut b));
         assert_eq!(p.cur, 2);
 
         // The file list closes the selected file and keeps its row.
-        assert!(!p.key("tab", &mut b));
+        assert!(!p.key(press("Tab"), &mut b));
         assert_eq!(p.list, Some(0));
-        assert!(!p.key("g", &mut b));
-        assert!(!p.key("g", &mut b));
-        assert!(!p.key("x", &mut b));
+        assert!(!p.key(press("g"), &mut b));
+        assert!(!p.key(press("g"), &mut b));
+        assert!(!p.key(press("x"), &mut b));
         assert_eq!(names(&p), ["b.md", "c.md"]);
         assert_eq!((p.list, p.cur), (Some(0), 1));
-        assert!(!p.key("enter", &mut b));
+        assert!(!p.key(press("Enter"), &mut b));
         assert_eq!((p.list, p.cur), (None, 0));
         assert!(first(&p).starts_with("b.md line 0"));
 
         // Closing the shown file shows the next one, or the one before it.
-        assert!(!p.key("x", &mut b));
+        assert!(!p.key(press("x"), &mut b));
         assert_eq!(names(&p), ["c.md"]);
         assert!(first(&p).starts_with("c.md"));
-        assert!(p.key("x", &mut b), "closing the last file quits");
+        assert!(p.key(press("x"), &mut b), "closing the last file quits");
     }
 
     #[test]
@@ -2441,10 +2436,10 @@ mod tests {
         let mut b = Vec::new();
         p.relayout(&mut b);
         p.top = 20; // block 10 on the page
-        p.key("s", &mut b);
+        p.key(press("s"), &mut b);
         assert!(p.source);
         assert_eq!(p.doc.lines[p.top].plain(), "Paragraph 10.");
-        p.key("s", &mut b);
+        p.key(press("s"), &mut b);
         assert!(!p.source);
         assert_eq!(p.doc.lines[p.top].plain(), "Paragraph 10.");
     }
@@ -2498,16 +2493,19 @@ mod tests {
             (&["g", "g"], 0),
             (&["G"], 95),
             (&["g", "w", "g"], 95),
-            (&["ctrl-u"], 93),
+            (&["Ctrl+u"], 93),
             (&["1", "0", "k"], 83),
         ] {
             for k in keys {
-                assert!(!p.key(k, &mut b));
+                assert!(!p.key(press(k), &mut b));
             }
             assert_eq!(p.top, top, "{keys:?}");
         }
-        assert!(!p.key("?", &mut b) && p.help);
-        assert!(!p.key("q", &mut b) && !p.help, "q closes the help first");
-        assert!(!p.key("Z", &mut b) && p.key("Z", &mut b));
+        assert!(!p.key(press("?"), &mut b) && p.help);
+        assert!(
+            !p.key(press("q"), &mut b) && !p.help,
+            "q closes the help first"
+        );
+        assert!(!p.key(press("Z"), &mut b) && p.key(press("Z"), &mut b));
     }
 }

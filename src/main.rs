@@ -6,6 +6,7 @@ mod highlight;
 mod images;
 mod ipc;
 mod jobs;
+mod keys;
 mod layout;
 mod mermaid;
 mod pager;
