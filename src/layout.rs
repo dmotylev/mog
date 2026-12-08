@@ -316,6 +316,8 @@ pub trait Hooks {
 pub struct Layouter<'a> {
     pub src: &'a str,
     pub hooks: Option<&'a mut dyn Hooks>,
+    /// Centre tables, as pictures are.
+    pub centre: bool,
 }
 
 type Node<'a> = &'a AstNode<'a>;
@@ -672,7 +674,7 @@ impl Layouter<'_> {
         f.lines.push(rule("─", "┴"));
         t.lines = f.lines.len();
         f.tables.push(t);
-        f
+        if self.centre { f.centred(total, w) } else { f }
     }
 }
 
@@ -879,7 +881,12 @@ mod tests {
     use super::*;
 
     fn layout(src: &str, w: usize) -> Frag {
-        Layouter { src, hooks: None }.layout(w)
+        Layouter {
+            src,
+            hooks: None,
+            centre: false,
+        }
+        .layout(w)
     }
 
     #[test]
@@ -960,6 +967,7 @@ mod tests {
         let f = Layouter {
             src: "> said `so`\n",
             hooks: None,
+            centre: false,
         }
         .layout(40);
         let ln = &f.lines[0];
@@ -976,6 +984,26 @@ mod tests {
             .map(|l| l.iter().map(|c| c.s.as_str()).collect())
             .collect();
         assert_eq!(lines, ["aaa", "bb", "ccccc", "ccc"]);
+    }
+
+    #[test]
+    fn tables_can_be_centred() {
+        let f = Layouter {
+            src: "| a | bb |\n|---|---|\n| 1 | 2 |\n",
+            hooks: None,
+            centre: true,
+        }
+        .layout(30);
+        // 10 columns wide in 30: 10 spaces before it.
+        assert_eq!(f.lines[0].plain(), format!("{}────┬─────", " ".repeat(10)));
+        assert_eq!(f.tables[0].cols, [(10, 14), (15, 20)]);
+        let wide = Layouter {
+            src: "| a | bb |\n|---|---|\n| 1 | 2 |\n",
+            hooks: None,
+            centre: true,
+        }
+        .layout(8);
+        assert!(wide.lines[0].plain().starts_with('─'), "too wide to centre");
     }
 
     #[test]
@@ -1033,6 +1061,7 @@ mod tests {
             Layouter {
                 src: md,
                 hooks: Some(&mut rec),
+                centre: false,
             }
             .layout(40);
             assert_eq!(rec.0.len() == 1, want, "{md:?}: {:?}", rec.0);
