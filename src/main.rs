@@ -1,6 +1,7 @@
 //! mog pages Markdown in a terminal with kitty graphics: large headings,
 //! Mermaid diagrams and local images are pictures, the rest is text.
 
+mod changes;
 mod config;
 mod highlight;
 mod images;
@@ -55,6 +56,21 @@ struct Cli {
     #[arg(long, value_name = "WHERE", num_args = 0..=1, require_equals = true, default_missing_value = "right")]
     pane: Option<Pane>,
 
+    /// With --pane, the new pane's share of the split, in percent: its
+    /// width beside, its height above or below [default: 50]
+    #[arg(long, value_name = "PCT", value_parser = clap::value_parser!(u8).range(10..=90))]
+    size: Option<u8>,
+
+    /// With --pane, the new pane's width in columns, for a pane right or
+    /// left; wins over --size
+    #[arg(long, value_name = "COLS", value_parser = clap::value_parser!(u16).range(10..))]
+    width: Option<u16>,
+
+    /// With --pane, the new pane's height in rows, for a pane above or
+    /// below; wins over --size
+    #[arg(long, value_name = "ROWS", value_parser = clap::value_parser!(u16).range(3..))]
+    height: Option<u16>,
+
     /// With --pane, open a new pane even if a mog pane in this tab could
     /// show the file
     #[arg(long)]
@@ -88,6 +104,10 @@ struct Cli {
     /// Take files from other mogs; used for panes opened with --pane
     #[arg(long, hide = true)]
     listen: bool,
+
+    /// Size this pane once Rex has laid it out: WHERE,CELLS|PCT%,ANCHOR
+    #[arg(long, hide = true)]
+    fit: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, serde::Deserialize)]
@@ -115,7 +135,7 @@ fn main() -> ExitCode {
 /// The agent skill, also published from skills/mog for `gh skill install`.
 const SKILL: &str = include_str!("../skills/mog/SKILL.md");
 
-fn run(cli: Cli) -> Result<(), String> {
+fn run(mut cli: Cli) -> Result<(), String> {
     if cli.skill {
         print!("{SKILL}");
         return Ok(());
@@ -128,6 +148,9 @@ fn run(cli: Cli) -> Result<(), String> {
         return close_file(&cli);
     }
     let cfg = config::load(cli.config.as_deref())?;
+    cli.size = cli.size.or(cfg.size);
+    cli.width = cli.width.or(cfg.width);
+    cli.height = cli.height.or(cfg.height);
     let theme = cli
         .theme
         .clone()
@@ -226,6 +249,9 @@ fn run(cli: Cli) -> Result<(), String> {
     gfx.centre = cfg.centre.unwrap_or(true);
     let mut pager = Pager::new(name, key, load, src, gfx);
     pager.from = std::env::var("MOG_FROM").ok();
+    if let (Some(spec), Ok(me)) = (cli.fit.clone(), std::env::var("REX_BLOCK")) {
+        std::thread::spawn(move || fit_pane(&spec, &me));
+    }
     pager.keys = keys::Keys::new(&cfg.keys)?;
     if let Some(c) = &cfg.colours.highlight {
         pager.highlight = config::hex(c)?;
@@ -323,6 +349,15 @@ fn pass_on(cli: &Cli) -> Vec<OsString> {
     if let Some(t) = &cli.theme {
         args.push(format!("--theme={t}").into());
     }
+    if let Some(pct) = cli.size {
+        args.push(format!("--size={pct}").into());
+    }
+    if let Some(n) = cli.width {
+        args.push(format!("--width={n}").into());
+    }
+    if let Some(n) = cli.height {
+        args.push(format!("--height={n}").into());
+    }
     if let Some(f) = &cli.font {
         args.extend(["--font".into(), f.clone().into_os_string()]);
     }
@@ -411,6 +446,33 @@ fn close_file(cli: &Cli) -> Result<(), String> {
     Ok(())
 }
 
+/// The new pane's share of the split: from its width or height in cells
+/// and the size of the pane it splits, else the size setting.
+fn ratio(cli: &Cli, pane: Pane) -> Option<u8> {
+    let want = match pane {
+        Pane::Right | Pane::Left => cli.width.map(|n| (n, "columns")),
+        Pane::Above | Pane::Below => cli.height.map(|n| (n, "rows")),
+        _ => None,
+    };
+    let cells = want.and_then(|(n, dim)| {
+        let block = std::env::var("REX_BLOCK").ok()?;
+        let out = rex(&[
+            "block".into(),
+            "call".into(),
+            "-b".into(),
+            block.into(),
+            "size".into(),
+        ])
+        .ok()?;
+        let size: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        let total = size.get(dim)?.as_u64()?;
+        // The split's divider takes a cell.
+        let pct = (n as u64 * 100 + total / 2) / total.max(1);
+        Some(pct.clamp(10, 90) as u8)
+    });
+    cells.or(cli.size)
+}
+
 fn rex(args: &[OsString]) -> Result<std::process::Output, String> {
     Command::new("rex")
         .args(args)
@@ -457,6 +519,9 @@ fn spawn_pane(
             .get_name()
             .to_string();
         args.extend(["--split".into(), dir.into()]);
+        if let Some(pct) = ratio(cli, pane) {
+            args.extend(["--ratio".into(), pct.to_string().into()]);
+        }
         if let Some(block) = std::env::var_os("REX_BLOCK") {
             args.extend(["--block".into(), block]);
         }
@@ -497,6 +562,11 @@ fn spawn_pane(
     if temp {
         args.push("--delete-file".into());
     }
+    // The new mog sizes its pane once Rex has laid it out, so this returns
+    // at once.
+    if let (Some(want), Ok(anchor)) = (fit_spec(cli, pane), std::env::var("REX_BLOCK")) {
+        args.push(format!("--fit={want},{anchor}").into());
+    }
     args.extend(["--".into(), file.as_os_str().into()]);
 
     let mut out = rex(&args)?;
@@ -514,10 +584,131 @@ fn spawn_pane(
     }
     let created: serde_json::Value =
         serde_json::from_slice(&out.stdout).map_err(|e| format!("rex: {e}"))?;
-    created["block_ids"][0]
+    let block: String = created["block_ids"][0]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| "rex: no block ID in its reply".into())
+        .ok_or_else(|| "rex: no block ID in its reply".to_string())?;
+    Ok(block)
+}
+
+/// What `--fit` asks for: where the pane is, and its size in cells or
+/// as a percentage.
+fn fit_spec(cli: &Cli, pane: Pane) -> Option<String> {
+    let cells = match pane {
+        Pane::Right | Pane::Left => cli.width,
+        Pane::Above | Pane::Below => cli.height,
+        Pane::Tab | Pane::Off => return None,
+    };
+    let dir = pane.to_possible_value()?.get_name().to_string();
+    match (cells, cli.size) {
+        (Some(n), _) => Some(format!("{dir},{n}")),
+        (None, Some(p)) => Some(format!("{dir},{p}%")),
+        _ => None,
+    }
+}
+
+/// A pane's size in cells as Rex client `client` lays it out, or as the
+/// client that laid it out last does, and which client that is. The
+/// block's owner can be a client that has not shown it at all.
+fn pane_size(block: &str, client: Option<&str>) -> Option<(u64, u64, String)> {
+    let out = rex(&[
+        "block".into(),
+        "call".into(),
+        "-b".into(),
+        block.into(),
+        "size".into(),
+    ])
+    .ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let all = v["desired"].as_array()?;
+    let d = match client {
+        Some(c) => all.iter().find(|d| d["client_id"].as_str() == Some(c))?,
+        None => all
+            .iter()
+            .max_by_key(|d| d["updated_at"].as_str().unwrap_or("").to_string())?,
+    };
+    Some((
+        d["columns"].as_u64()?,
+        d["rows"].as_u64()?,
+        d["client_id"].as_str()?.to_string(),
+    ))
+}
+
+/// Moves the border between this pane and the one it split from, so this
+/// one is as wide or tall as `spec` asks. Rex's own ratio is only a share
+/// of the split, and it can balance the panes again as one opens, so this
+/// waits for the layout to settle first.
+fn fit_pane(spec: &str, block: &str) {
+    let mut parts = spec.splitn(3, ',');
+    let (Some(dir), Some(want), Some(anchor)) = (parts.next(), parts.next(), parts.next()) else {
+        return;
+    };
+    let across = matches!(dir, "right" | "left");
+    let dim = |s: &(u64, u64, String)| if across { s.0 } else { s.1 };
+    // Both as the client showing the new pane lays them out.
+    let sizes = || {
+        let mine = pane_size(block, None)?;
+        let theirs = pane_size(anchor, Some(&mine.2))?;
+        Some((dim(&theirs), dim(&mine)))
+    };
+    let settle = || {
+        let mut last = None;
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let now = sizes();
+            if now.is_some() && now == last {
+                return now;
+            }
+            last = now;
+        }
+        None
+    };
+    let Some(session) = rex(&["whoami".into(), "--json".into()])
+        .ok()
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| v["session_id"].as_str().map(str::to_owned))
+    else {
+        return;
+    };
+    // Rex rounds the border to whole cells, so aim again by what is off.
+    let mut aim: Option<f64> = None;
+    for _ in 0..4 {
+        let Some((a, b)) = settle() else { return };
+        // The two panes and the divider between them.
+        let total = a + b + 1;
+        let want = match want.strip_suffix('%') {
+            Some(p) => total * p.parse::<u64>().unwrap_or(50) / 100,
+            None => want.parse().unwrap_or(b),
+        }
+        .clamp(3, total.saturating_sub(4));
+        if b == want {
+            return;
+        }
+        let target = match aim {
+            Some(t) => t + want as f64 - b as f64,
+            None => want as f64 + 0.5,
+        };
+        aim = Some(target);
+        // The part before the border gets the ratio's share; the divider
+        // goes with the part after.
+        let (before, after, ratio) = match dir {
+            "right" | "below" => (anchor, block, 1.0 - (target + 1.0) / total as f64),
+            _ => (block, anchor, target / total as f64),
+        };
+        let call = serde_json::json!({
+            "session_id": session,
+            "direction": if across { "horizontal" } else { "vertical" },
+            "before_block_id": before,
+            "after_block_id": after,
+            "ratio": ratio.clamp(0.01, 0.99),
+        });
+        let _ = rex(&[
+            "api".into(),
+            "call".into(),
+            "session.resize_pane".into(),
+            call.to_string().into(),
+        ]);
+    }
 }
 
 #[cfg(test)]

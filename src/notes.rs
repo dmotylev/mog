@@ -42,6 +42,11 @@ pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot 
     for (i, ln) in f.lines.iter().enumerate() {
         let mut col = 0;
         for c in &ln.cells {
+            // Text shown as removed since the last read is not the file's.
+            if c.st.removed {
+                col += c.w;
+                continue;
+            }
             for ch in c.s.chars().filter(|c| c.is_alphanumeric()) {
                 for low in ch.to_lowercase() {
                     at.push((hay.len(), i, col));

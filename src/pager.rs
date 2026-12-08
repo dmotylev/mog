@@ -77,6 +77,10 @@ type Outgoing<'a> = (usize, String, &'a str, Option<&'a str>, &'a [Note]);
 /// Highlighter yellow, behind commented text; comment bands use a darker
 /// shade of it.
 pub const HIGHLIGHT: [u8; 3] = [255, 214, 40];
+/// Behind text that is new since the file was last read.
+const ADDED: [u8; 3] = [60, 200, 90];
+/// Behind text that is gone since then.
+const REMOVED: [u8; 3] = [230, 70, 70];
 pub const HIGHLIGHT_DARK: [u8; 3] = [170, 135, 0];
 
 /// Rows above the first file in the file list.
@@ -104,6 +108,7 @@ struct Fit {
     pictures: bool,
     centre: bool,
     source: bool,
+    changes: bool,
     jobs: u64,
 }
 
@@ -152,6 +157,9 @@ struct Entry {
     /// Comments not yet sent, and the pane that showed the file.
     notes: Vec<Note>,
     from: Option<String>,
+    /// The version last read, and where its changes start on `laid`.
+    old: String,
+    changes: Vec<usize>,
 }
 
 impl Entry {
@@ -170,6 +178,8 @@ impl Entry {
             hl: false,
             notes: Vec::new(),
             from: None,
+            old: String::new(),
+            changes: Vec::new(),
         }
     }
 }
@@ -414,6 +424,17 @@ pub struct Pager {
     pasting: bool,
     /// How far the help screen is scrolled.
     help_top: usize,
+    /// The version of the shown file last read, where the changes since
+    /// start on `base`, and on `doc`.
+    old: String,
+    changes: Vec<usize>,
+    change_at: Vec<usize>,
+    show_changes: bool,
+    /// Say how many changes there are after the next layout.
+    announce: bool,
+    /// The change last gone to, and the view it left: near the end of a
+    /// page the view cannot reach the change, so this counts on from it.
+    at_change: Option<(usize, usize)>,
     /// Behind commented text, and comment bands.
     pub highlight: [u8; 3],
     pub band: [u8; 3],
@@ -460,6 +481,7 @@ impl Pager {
     /// A pager showing `src`, read by `load` from the file called `name`;
     /// `key` is its canonical path.
     pub fn new(name: String, key: Option<PathBuf>, load: Loader, src: String, gfx: Gfx) -> Pager {
+        let old = crate::changes::baseline(key.as_deref(), &src);
         let first = Entry::new(name, key, gfx.dir.clone());
         Pager {
             tty: None,
@@ -496,6 +518,12 @@ impl Pager {
             from: None,
             pasting: false,
             help_top: 0,
+            old,
+            changes: Vec::new(),
+            change_at: Vec::new(),
+            show_changes: true,
+            announce: true,
+            at_change: None,
             highlight: HIGHLIGHT,
             band: HIGHLIGHT_DARK,
             files: vec![first],
@@ -538,6 +566,7 @@ impl Pager {
     fn reload(&mut self, b: &mut Vec<u8>) {
         match (self.load)() {
             Ok(src) => {
+                self.announce = self.src != src;
                 self.src = src;
                 self.gfx.jobs.forget();
                 self.relayout(b);
@@ -812,6 +841,45 @@ impl Pager {
             }
             .layout(w)
         };
+        self.changes.clear();
+        if self.show_changes && self.old != self.src {
+            use crate::changes::{blocks, mark, source_lines};
+            let (old, units, old_units) = if self.source {
+                (
+                    source_frag(&self.old, w),
+                    source_lines(&self.src),
+                    source_lines(&self.old),
+                )
+            } else {
+                let old = Layouter {
+                    src: &self.old,
+                    hooks: None,
+                    centre,
+                }
+                .layout(w);
+                (old, blocks(&self.src), blocks(&self.old))
+            };
+            let lay = |s: &str| {
+                Layouter {
+                    src: s,
+                    hooks: None,
+                    centre,
+                }
+                .layout(w)
+            };
+            self.changes = mark(
+                &mut self.base,
+                &units,
+                &old,
+                &old_units,
+                w,
+                !self.source,
+                &lay,
+            );
+        }
+        if std::mem::take(&mut self.announce) {
+            self.say_changes();
+        }
         self.apply_notes();
         self.matched = None;
         self.top = self.place((anchor, delta));
@@ -885,6 +953,8 @@ impl Pager {
         e.laid = Some((doc, fit));
         std::mem::swap(&mut e.notes, &mut self.notes);
         std::mem::swap(&mut e.from, &mut self.from);
+        std::mem::swap(&mut e.old, &mut self.old);
+        e.changes = std::mem::take(&mut self.changes);
         std::mem::swap(&mut e.load, &mut self.load);
         std::mem::swap(&mut e.src, &mut self.src);
         std::mem::swap(&mut e.watch, &mut self.watch);
@@ -905,6 +975,8 @@ impl Pager {
         self.source = e.source;
         std::mem::swap(&mut e.notes, &mut self.notes);
         std::mem::swap(&mut e.from, &mut self.from);
+        std::mem::swap(&mut e.old, &mut self.old);
+        let changes = std::mem::take(&mut e.changes);
         self.query = std::mem::take(&mut e.query);
         self.hl = e.hl;
         self.gfx.dir = e.dir.clone();
@@ -930,12 +1002,15 @@ impl Pager {
             // Unchanged: keep the page, and the pictures already sent.
             Some((doc, _)) => {
                 self.base = doc;
+                self.changes = changes;
+                self.say_changes();
                 self.apply_notes();
                 self.top = self.place(view);
                 self.clamp();
             }
             None => {
                 self.restore = Some(view);
+                self.announce = true;
                 self.relayout(b);
             }
         }
@@ -950,6 +1025,7 @@ impl Pager {
             pictures: g.on(),
             centre: g.centre,
             source: self.source,
+            changes: self.show_changes,
             jobs: self.jobs_done,
         }
     }
@@ -1100,6 +1176,7 @@ impl Pager {
             Err(e) => return self.message = e,
         };
         let mut e = Entry::new(o.name, key, dir);
+        e.old = crate::changes::baseline(e.key.as_deref(), &src);
         e.from = o.from;
         e.load = load;
         e.src = src;
@@ -1440,7 +1517,12 @@ impl Pager {
         let room = self.rows.saturating_sub(LIST_HEAD + 2).max(1);
         for (i, e) in self.files.iter().enumerate().skip(top).take(room) {
             let mut ln = cells(
-                &format!("{} {}", if i == self.cur { '•' } else { ' ' }, e.name),
+                &format!(
+                    "{} {}{}",
+                    if i == self.cur { '•' } else { ' ' },
+                    e.name,
+                    if self.unread(i) { "  (changed)" } else { "" }
+                ),
                 &Style {
                     bold: i == self.cur,
                     ..Style::default()
@@ -1585,6 +1667,23 @@ impl Pager {
                 _ => write!(b, ";38;5;{i}"),
             };
         }
+        if to.removed {
+            b.extend_from_slice(b";9");
+        }
+        // Added text on green, removed on red, as diffs show them.
+        if (to.added || to.removed) && !(to.band || to.hilite || to.mark || to.found > 0) {
+            let ink = if to.removed { REMOVED } else { ADDED };
+            if self.gfx.bg_ok {
+                let bg = self.gfx.bg;
+                let p = if dark(bg) { 26 } else { 32 };
+                let m = |k: usize| (bg[k] as u32 * (100 - p) + ink[k] as u32 * p + 50) / 100;
+                let _ = write!(b, ";48;2;{};{};{}", m(0), m(1), m(2));
+            } else if to.removed {
+                b.extend_from_slice(b";30;101");
+            } else {
+                b.extend_from_slice(b";30;102");
+            }
+        }
         if (to.band || to.hilite) && !to.code {
             let bg = self.gfx.bg;
             if self.gfx.bg_ok {
@@ -1604,7 +1703,7 @@ impl Pager {
                 b.extend_from_slice(b";100");
             }
         }
-        if to.code {
+        if to.code && !(to.added || to.removed) {
             let bg = self.gfx.bg;
             if self.gfx.bg_ok {
                 let mix = |x: u8| {
@@ -1973,14 +2072,7 @@ impl Pager {
                     let Some((from, to)) = self.selected_cols(i) else {
                         continue;
                     };
-                    let mut col = 0;
-                    let mut text = String::new();
-                    for c in &self.doc.lines[i].cells {
-                        if col >= from && col <= to {
-                            text.push_str(&c.s);
-                        }
-                        col += c.w;
-                    }
+                    let (text, _) = current_text(&self.doc.lines[i].cells, from, to);
                     if !text.trim().is_empty() {
                         words.push(text.trim().to_string());
                     }
@@ -1990,6 +2082,7 @@ impl Pager {
             Some(Picked::Cells { t, rows, cols }) => {
                 let tb = &self.doc.tables[t];
                 return (rows.0..=rows.1)
+                    .filter(|&r| !tb.text[r].is_empty())
                     .map(|r| tsv(&tb.text[r][cols.0..=cols.1]))
                     .collect::<Vec<_>>()
                     .join("\n");
@@ -2009,6 +2102,7 @@ impl Pager {
             {
                 if let Some(r) = (0..tb.rows.len()).find(|&r| tb.in_row(r, i))
                     && rows.insert((t, r))
+                    && !tb.text[r].is_empty()
                 {
                     out.push(tsv(&tb.text[r]));
                 }
@@ -2031,16 +2125,10 @@ impl Pager {
             let Some((from, to)) = self.selected_cols(i) else {
                 continue;
             };
-            let mut col = 0;
-            let mut text = String::new();
-            for c in &self.doc.lines[i].cells {
-                if col >= from && col <= to {
-                    text.push_str(&c.s);
-                }
-                col += c.w;
-            }
+            let (text, gone) = current_text(&self.doc.lines[i].cells, from, to);
             let text = text.trim_end().to_string();
-            if pic.is_some() && text.is_empty() {
+            // A line of removed text only, or empty under a picture.
+            if (pic.is_some() || gone) && text.is_empty() {
                 continue;
             }
             out.push(text);
@@ -2176,6 +2264,22 @@ impl Pager {
             Act::Annotate => self.annotate(),
             Act::Notes => self.toggle_notes(),
             Act::Send => self.send_notes(),
+            Act::NextChange => self.goto_change(true),
+            Act::PrevChange => self.goto_change(false),
+            Act::Changes => {
+                self.show_changes = !self.show_changes;
+                self.announce = self.show_changes;
+                self.relayout(b);
+                if !self.show_changes {
+                    self.message =
+                        format!("changes hidden; {} shows them", self.key_for(Act::Changes));
+                }
+            }
+            Act::MarkRead => {
+                self.mark_read(self.cur);
+                self.relayout(b);
+                self.message = "marked as read: changes from now on are shown".into();
+            }
             _ => {}
         }
         self.clamp();
@@ -2242,6 +2346,9 @@ impl Pager {
                 .filter_map(|s| s.quote)
                 .map(|(a, e)| ((mv(a.0), a.1), (mv(e.0), e.1)))
                 .collect();
+            self.change_at = self.changes.iter().map(|&l| mv(l)).collect();
+        } else {
+            self.change_at = self.changes.clone();
         }
         self.doc = doc;
     }
@@ -2541,12 +2648,19 @@ impl Pager {
                 failed = Some(to.to_string());
             }
         }
+        let relay = done.contains(&self.cur);
         for i in done {
             if i == self.cur {
                 self.notes.clear();
             } else {
                 self.files[i].notes.clear();
             }
+            // Sent: the version commented on is read, so the agent's
+            // answer shows as changes to it.
+            self.mark_read(i);
+        }
+        if relay {
+            self.relayout(&mut Vec::new());
         }
         self.apply_notes();
         self.message = match failed {
@@ -2557,6 +2671,113 @@ impl Pager {
             ),
         };
     }
+}
+
+/// Changes since a file was last read.
+impl Pager {
+    /// Whether file `i` changed since it was last read.
+    fn unread(&self, i: usize) -> bool {
+        if i == self.cur {
+            self.old != self.src
+        } else {
+            self.files[i].old != self.files[i].src
+        }
+    }
+
+    /// Makes the version of file `i` on screen the one last read; the
+    /// caller lays the shown file out again.
+    fn mark_read(&mut self, i: usize) {
+        let key = self.files[i].key.clone();
+        let src = if i == self.cur {
+            self.old = self.src.clone();
+            self.changes.clear();
+            &self.src
+        } else {
+            let e = &mut self.files[i];
+            e.old = e.src.clone();
+            e.laid = None;
+            &e.src
+        };
+        if let Some(k) = key {
+            crate::changes::save(&k, src);
+        }
+    }
+
+    fn say_changes(&mut self) {
+        let n = self.changes.len();
+        if n > 0 && self.show_changes {
+            self.message = format!(
+                "{n} change{} since you last read this: {} goes to the next, {} marks it read",
+                if n == 1 { "" } else { "s" },
+                self.key_for(Act::NextChange),
+                self.key_for(Act::MarkRead),
+            );
+        }
+    }
+
+    /// Scrolls to the next or previous change, a little below the top.
+    fn goto_change(&mut self, next: bool) {
+        let at = |p: usize| p.saturating_sub(2);
+        let n = self.change_at.len();
+        let k = match self.at_change {
+            // Still where the last jump left it: count on from that change.
+            Some((k, top)) if top == self.top && k < n => {
+                if next {
+                    (k + 1 < n).then_some(k + 1)
+                } else {
+                    k.checked_sub(1)
+                }
+            }
+            _ if next => self.change_at.iter().position(|&p| at(p) >= self.top),
+            _ => self.change_at.iter().rposition(|&p| at(p) < self.top),
+        };
+        match k {
+            Some(k) => {
+                self.top = at(self.change_at[k]);
+                self.clamp();
+                self.at_change = Some((k, self.top));
+                self.message = format!("change {} of {n}", k + 1);
+            }
+            None if n == 0 => {
+                self.message = if self.show_changes {
+                    "no changes since you last read this".into()
+                } else {
+                    format!(
+                        "changes are hidden; {} shows them",
+                        self.key_for(Act::Changes)
+                    )
+                }
+            }
+            None => {
+                self.message = format!("no more changes {}", if next { "below" } else { "above" })
+            }
+        }
+    }
+}
+
+/// The text of `cells` between columns `from` and `to`, inclusive, as the
+/// file has it now: without words shown as removed, or the space they
+/// leave. Says whether any were left out.
+fn current_text(cells: &[Cell], from: usize, to: usize) -> (String, bool) {
+    let mut text = String::new();
+    let mut gone = false;
+    let mut col = 0;
+    let mut skipped = false;
+    for c in cells {
+        if col >= from && col <= to {
+            if c.st.removed {
+                gone = true;
+                skipped = true;
+            } else if skipped && c.s == " " && (text.is_empty() || text.ends_with(' ')) {
+                // The space after a removed word, next to one already kept.
+            } else {
+                text.push_str(&c.s);
+                skipped = false;
+            }
+        }
+        col += c.w;
+    }
+    (text, gone)
 }
 
 /// Inline code is coloured instead of shaded, which keeps runs of short
@@ -3080,6 +3301,51 @@ mod tests {
         // Nowhere to send without an opener.
         assert!(!p.key(press("S"), &mut b));
         assert!(p.message.contains("no comments"));
+    }
+
+    #[test]
+    fn changes_since_the_last_read() {
+        let mut p = pager(0, vec![]);
+        p.cols = 40;
+        p.rows = 10;
+        p.old = "One.\n\nTwo.\n\nThree.\n".into();
+        p.src = "One.\n\nTwo, changed.\n\nThree.\n\nFour.\n".into();
+        p.announce = true;
+        let mut b = Vec::new();
+        p.relayout(&mut b);
+        assert_eq!(p.change_at.len(), 2, "{:?}", p.doc.lines);
+        assert!(p.message.starts_with("2 changes"), "{}", p.message);
+        assert!(!p.key(press(")"), &mut b));
+        assert_eq!(p.message, "change 1 of 2");
+        assert!(!p.key(press(")"), &mut b));
+        assert_eq!(p.message, "change 2 of 2");
+        // Hidden, then shown again.
+        assert!(!p.key(press("D"), &mut b) && p.change_at.is_empty());
+        assert!(!p.key(press("D"), &mut b) && p.change_at.len() == 2);
+        // Read: nothing is marked any more.
+        assert!(!p.key(press("M"), &mut b));
+        assert!(p.change_at.is_empty() && p.old == p.src);
+        let marked = p.doc.lines.iter().flat_map(|l| &l.cells);
+        assert!(!marked.clone().any(|c| c.st.added || c.st.removed));
+    }
+
+    #[test]
+    fn copies_the_text_as_it_is_now() {
+        let row = |s: &str, removed: bool| {
+            cells(
+                s,
+                &Style {
+                    removed,
+                    ..Style::default()
+                },
+            )
+        };
+        let mut cs = row("the ", false);
+        cs.extend(row("fast", true));
+        cs.extend(row(" slow parser", false));
+        assert_eq!(current_text(&cs, 0, 99), ("the slow parser".into(), true));
+        let gone = row("all of it", true);
+        assert_eq!(current_text(&gone, 0, 99), (String::new(), true));
     }
 
     #[test]

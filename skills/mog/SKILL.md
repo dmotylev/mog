@@ -64,6 +64,15 @@ the file, as the comment asks. The line numbers are in the Markdown
 source. "(no longer in the file)" means the text changed after the comment
 was made.
 
+## Revising a document
+
+mog shows the user what changed in a file since they last read it: new
+text on green, removed text on red and struck through. So when the user asks for
+changes, edit the same file in place rather than writing a new one, and
+show it again with `mog --pane FILE`; they will see just your edits.
+Sending comments marks the file as read, so your answer to them is what
+shows as changed.
+
 ## What renders well
 
 `#`, `##` and `###` headings become large pictures, ` ```mermaid ` blocks become
