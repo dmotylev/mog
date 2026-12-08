@@ -397,14 +397,44 @@ pub fn config_section(mode: &str, t: Table) -> String {
 /// Help rows: the keys as shown, and what they do. Unbound actions are
 /// left out.
 pub fn help(m: &Mode) -> Vec<(String, &'static str)> {
+    help_rows(m).into_iter().map(|(k, _, w)| (k, w)).collect()
+}
+
+/// The help screen's rows of `m`, with their actions.
+pub fn help_rows(m: &Mode) -> Vec<(String, Act, &'static str)> {
     m.rows
         .iter()
         .filter(|(keys, _, _)| !keys.is_empty())
-        .map(|(keys, _, what)| {
+        .map(|(keys, act, what)| {
             let shown: Vec<String> = keys.iter().map(|k| shown(k)).collect();
-            (shown.join(" "), *what)
+            (shown.join(" "), *act, *what)
         })
         .collect()
+}
+
+/// The part of the help screen a page key is in, in the order they come.
+pub const SECTIONS: &[&str] = &[
+    "Moving",
+    "Searching",
+    "Viewing",
+    "Files",
+    "Changes since you last read",
+    "Comments",
+    "General",
+];
+
+/// Which of `SECTIONS` a page action is in.
+pub fn section(act: Act) -> usize {
+    use Act::*;
+    match act {
+        Down | Up | HalfDown | HalfUp | PageDown | PageUp | Top | Bottom => 0,
+        Find | Next | Prev | Escape => 1,
+        Source | Centre => 2,
+        List | PrevFile | NextFile | Close | Pop => 3,
+        NextChange | PrevChange | Changes | MarkRead => 4,
+        Annotate | Notes | Send | Reviewed => 5,
+        _ => 6,
+    }
 }
 
 /// A binding as the help screen shows it: `Ctrl+d` as ctrl-d, `g g` as
