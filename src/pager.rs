@@ -1299,7 +1299,8 @@ impl Pager {
             out.push((format!("{n} files"), Mark::Quiet));
         }
         let waiting = self.files.iter().filter(|e| e.review).count();
-        if waiting > 0 {
+        // With one file open, "needs review" says it all.
+        if waiting > 0 && n > 1 {
             out.push((format!("{waiting} to review"), Mark::Quiet));
         }
         let here = self.notes.len();
@@ -3518,6 +3519,10 @@ mod tests {
             p.status().is_empty() && !p.bottom_line(),
             "one file, nothing to say"
         );
+        p.files[0].review = true;
+        let only: Vec<String> = p.status().into_iter().map(|s| s.0).collect();
+        assert_eq!(only, ["needs review"], "one file: no count");
+        p.files[0].review = false;
         p.open(file("b.md", true), &mut b);
         let segs = |p: &Pager| p.status().into_iter().map(|s| s.0).collect::<Vec<_>>();
         assert_eq!(segs(&p), ["2 files", "1 to review", "needs review"]);
