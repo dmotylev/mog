@@ -113,6 +113,17 @@ pub fn decode_image(path: &Path) -> Result<RgbaImage, String> {
     Ok(reader()?.decode().map_err(|e| e.to_string())?.to_rgba8())
 }
 
+/// The system's fonts, for text in SVGs, loaded once.
+fn svg_fonts() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
+    use std::sync::{Arc, OnceLock};
+    static FONTS: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    Arc::clone(FONTS.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    }))
+}
+
 /// Whether `data` starts as an SVG does, after any XML prologue.
 fn looks_like_svg(data: &[u8]) -> bool {
     let head = String::from_utf8_lossy(&data[..data.len().min(1024)]).to_ascii_lowercase();
@@ -124,15 +135,8 @@ fn looks_like_svg(data: &[u8]) -> bool {
 /// it, as data, are drawn. Text uses the system's fonts.
 fn render_svg(data: &[u8]) -> Result<RgbaImage, String> {
     use resvg::{tiny_skia, usvg};
-    use std::sync::{Arc, OnceLock};
-    static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
-    let fonts = FONTS.get_or_init(|| {
-        let mut db = usvg::fontdb::Database::new();
-        db.load_system_fonts();
-        Arc::new(db)
-    });
     let mut opt = usvg::Options {
-        fontdb: Arc::clone(fonts),
+        fontdb: svg_fonts(),
         ..usvg::Options::default()
     };
     opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
@@ -206,8 +210,10 @@ mod tests {
         let px = decode_image(&svg).unwrap();
         assert_eq!((px.width(), px.height()), (120, 20));
         assert_eq!(px.get_pixel(5, 5).0, [255, 0, 0, 255]);
+        // Where there are fonts: a bare CI machine has none.
         assert!(
-            (30..60).any(|x| (2..18).any(|y| px.get_pixel(x, y).0[3] > 0)),
+            svg_fonts().is_empty()
+                || (30..60).any(|x| (2..18).any(|y| px.get_pixel(x, y).0[3] > 0)),
             "the text is drawn"
         );
         // Found by its content too, whatever its name.
