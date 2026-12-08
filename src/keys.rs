@@ -38,6 +38,7 @@ pub enum Act {
     NextChange,
     PrevChange,
     Changes,
+    Flip,
     MarkRead,
     // The file list.
     ListNext,
@@ -121,6 +122,11 @@ pub const PAGE: Table = &[
     ),
     (&["("], Act::PrevChange, "previous change"),
     (&["D"], Act::Changes, "show or hide the changes"),
+    (
+        &["F"],
+        Act::Flip,
+        "flip changed pictures and diagrams: as they are, or as they were",
+    ),
     (
         &["M"],
         Act::MarkRead,
@@ -213,6 +219,7 @@ const NAMES: &[(&str, Act)] = &[
     ("next-change", Act::NextChange),
     ("prev-change", Act::PrevChange),
     ("toggle-changes", Act::Changes),
+    ("flip-pictures", Act::Flip),
     ("mark-read", Act::MarkRead),
     ("annotate", Act::Annotate),
     ("toggle-annotations", Act::Notes),
@@ -435,7 +442,7 @@ pub fn section(act: Act) -> usize {
         Find | Next | Prev | Escape => 1,
         Source | Centre => 2,
         List | PrevFile | NextFile | Close | Pop => 3,
-        NextChange | PrevChange | Changes | MarkRead => 4,
+        NextChange | PrevChange | Changes | Flip | MarkRead => 4,
         Annotate | Notes | Send | Reviewed => 5,
         _ => 6,
     }

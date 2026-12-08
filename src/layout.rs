@@ -86,6 +86,8 @@ pub struct Line {
     pub extra: String,
     /// Which of a table's rules this is, if one.
     pub edge: Edge,
+    /// The line above a changed picture, saying so.
+    pub flip: bool,
 }
 
 /// A table's rules. Over shaded rows, the first is drawn at the bottom of

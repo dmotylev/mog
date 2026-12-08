@@ -4,7 +4,9 @@
 //! outlives the pane. The page shows the current version against it: new
 //! text tinted, removed text struck through where it was. A changed
 //! paragraph is compared word by word and wrapped again; a changed table,
-//! code block or picture shows its old lines struck through above the new.
+//! code block or table shows its old lines struck through above the new. A
+//! changed picture or diagram is shown as it is, with a line above saying
+//! so, or flipped, as it was.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -680,10 +682,57 @@ fn table_rows(old: &str, new: &str, lay: &dyn Fn(&str) -> Frag) -> Option<(Vec<L
     Some((lines, t))
 }
 
+/// How changed pictures and diagrams are shown: as they are, under a line
+/// saying they changed, or with `before`, as they were.
+pub struct Pics<'a> {
+    pub before: bool,
+    /// The key that flips them, for that line.
+    pub key: String,
+    /// Lays out a block with its pictures drawn.
+    pub lay: &'a mut dyn FnMut(&str) -> Frag,
+}
+
+/// The line above a changed picture, at column `col`.
+fn flip_line(col: usize, src: usize, pics: &Pics) -> Line {
+    let (text, st) = if pics.before {
+        (
+            format!(
+                "as it was when you last read it · {} shows it now",
+                pics.key
+            ),
+            Style {
+                dim: true,
+                italic: true,
+                ..Style::default()
+            },
+        )
+    } else {
+        (
+            format!(
+                "changed since you last read it · {} shows it before",
+                pics.key
+            ),
+            Style {
+                added: true,
+                ..Style::default()
+            },
+        )
+    };
+    let mut cells = crate::layout::cells(&" ".repeat(col), &Style::default());
+    cells.extend(crate::layout::cells(&text, &st));
+    Line {
+        cells,
+        src,
+        flip: true,
+        ..Line::default()
+    }
+}
+
 /// Marks on `new` what changed since `old`, the same text laid out the
 /// same way. `units` are what the lines' `src` number, in each. Gives the
 /// first line of each change: of each changed unit if `each`, else of each
 /// run of changed units.
+#[allow(clippy::too_many_arguments)]
 pub fn mark(
     new: &mut Frag,
     new_units: &[String],
@@ -692,6 +741,7 @@ pub fn mark(
     w: usize,
     each: bool,
     lay: &dyn Fn(&str) -> Frag,
+    mut pics: Option<Pics>,
 ) -> Vec<usize> {
     let ops = diff(old_units, new_units);
     let (nr, or) = (ranges(new, new_units.len()), ranges(old, old_units.len()));
@@ -765,6 +815,9 @@ pub fn mark(
     };
     let mut out: Vec<Line> = Vec::with_capacity(src.len());
     let mut swapped: Vec<(usize, Table)> = Vec::new();
+    // Pictures flipped: the new ones' lines, and the old ones in their place.
+    let mut gone: Vec<Range<usize>> = Vec::new();
+    let mut was: Vec<crate::layout::Placed> = Vec::new();
     let mut shift = vec![0; src.len()];
     let mut starts: Vec<(usize, usize)> = Vec::new(); // (hunk, line)
     let note = |h: usize, at: usize, starts: &mut Vec<(usize, usize)>| {
@@ -843,6 +896,34 @@ pub fn mark(
                         out.push(src[n].clone());
                     }
                     swapped.push((ti, t));
+                } else if let Some(pics) = pics.as_mut().filter(|_| in_picture(&r)) {
+                    let col = new
+                        .images
+                        .iter()
+                        .filter(|p| r.contains(&p.line))
+                        .map(|p| p.col)
+                        .min()
+                        .unwrap_or(0);
+                    out.push(flip_line(col, j, pics));
+                    if pics.before {
+                        let mut o = (pics.lay)(&old_units[*oi]);
+                        let at = out.len();
+                        shift[r.clone()].fill(at);
+                        gone.push(r.clone());
+                        was.extend(o.images.drain(..).map(|mut p| {
+                            p.line += at;
+                            p
+                        }));
+                        out.extend(o.lines.into_iter().map(|mut l| {
+                            l.src = j;
+                            l
+                        }));
+                    } else {
+                        for (n, l) in lines.iter().enumerate() {
+                            shift[r.start + n] = out.len();
+                            out.push(l.clone());
+                        }
+                    }
                 } else if in_picture(&r) || in_table(&r) {
                     // Kept whole: the old version struck through above.
                     let s = struck(old, j);
@@ -920,9 +1001,13 @@ pub fn mark(
     }
     emit_before(new_units.len(), &mut out, &mut starts);
     let moved = |l: usize| shift.get(l).copied().unwrap_or(out.len());
+    new.images
+        .retain(|p| !gone.iter().any(|r| r.contains(&p.line)));
     for p in &mut new.images {
         p.line = moved(p.line);
     }
+    new.images.extend(was);
+    new.images.sort_by_key(|p| p.line);
     for t in &mut new.tables {
         t.line = moved(t.line);
     }
@@ -962,6 +1047,7 @@ mod tests {
             w,
             true,
             &|s| page(s, w),
+            None,
         );
         let mut s = String::new();
         for l in &f.lines {
@@ -1050,6 +1136,78 @@ mod tests {
     }
 
     #[test]
+    fn changed_pictures_flip() {
+        use crate::layout::Hooks;
+        use crate::raster::Img;
+        use std::rc::Rc;
+        // Pictures two lines high, numbered by their file.
+        struct Pic;
+        impl Hooks for Pic {
+            fn heading(&mut self, _: &str, _: u8, _: usize) -> Option<Frag> {
+                None
+            }
+            fn diagram(&mut self, _: &str, _: usize) -> Result<Frag, String> {
+                Err(String::new())
+            }
+            fn picture(&mut self, dest: &str, _: &str, _: usize) -> Result<Frag, String> {
+                let img = Rc::new(Img {
+                    id: dest.len() as u32,
+                    sent: Default::default(),
+                    render: Box::new(|| image::RgbaImage::new(1, 1)),
+                });
+                Ok(Frag::image(2, 4, img, ""))
+            }
+        }
+        let drawn = |s: &str| {
+            Layouter {
+                src: s,
+                hooks: Some(&mut Pic),
+                centre: false,
+            }
+            .layout(40)
+        };
+        let (old, new) = ("Intro\n\n![a](o.png)\n", "Intro\n\n![a](new.png)\n");
+        let flip = |before: bool| {
+            let mut f = drawn(new);
+            let mut lay = |s: &str| drawn(s);
+            let at = mark(
+                &mut f,
+                &blocks(new),
+                &page(old, 40),
+                &blocks(old),
+                40,
+                true,
+                &|s| page(s, 40),
+                Some(Pics {
+                    before,
+                    key: "F".into(),
+                    lay: &mut lay,
+                }),
+            );
+            (f, at)
+        };
+        // As it is: a line saying it changed, then the new picture, and
+        // nothing struck through.
+        let (f, at) = flip(false);
+        let l = f.lines.iter().position(|l| l.flip).expect("a line above");
+        assert_eq!(at, [l]);
+        assert!(
+            f.lines[l]
+                .plain()
+                .contains("changed since you last read it · F")
+        );
+        assert_eq!(f.images.len(), 1);
+        assert_eq!((f.images[0].img.id, f.images[0].line), (7, l + 1));
+        assert!(!f.lines.iter().flat_map(|l| &l.cells).any(|c| c.st.removed));
+        // As it was: the old picture in its place.
+        let (f, _) = flip(true);
+        let l = f.lines.iter().position(|l| l.flip).unwrap();
+        assert!(f.lines[l].plain().contains("as it was"));
+        assert_eq!(f.images.len(), 1);
+        assert_eq!((f.images[0].img.id, f.images[0].line), (5, l + 1));
+    }
+
+    #[test]
     fn tables_and_code_change_by_line() {
         let old = "| a | b |\n|---|---|\n| 1 | 2 |\n| 5 | 6 |\n\n```\nlet x = 1;\n```\n";
         let new = "| a | b |\n|---|---|\n| 1 | 3 |\n| 5 | 6 |\n| 7 | 8 |\n\n```\nlet x = 1;\nlet y = 2;\n```\n";
@@ -1062,6 +1220,7 @@ mod tests {
             40,
             true,
             &|s| page(s, 40),
+            None,
         );
         assert_eq!(at.len(), 2, "each changed block");
         let t = &f.tables[0];
@@ -1107,6 +1266,7 @@ mod tests {
             40,
             false,
             &|s| source_frag(s, 40),
+            None,
         );
         assert_eq!(at.len(), 1);
         let text: Vec<String> = f.lines.iter().map(|l| l.plain()).collect();
