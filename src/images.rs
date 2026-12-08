@@ -99,19 +99,60 @@ pub fn decode_image(path: &Path) -> Result<RgbaImage, String> {
     if reader()?.format().is_none() {
         let svg = path
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
-        return Err(if svg {
-            "SVG is not supported"
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
+        return if svg || looks_like_svg(&data) {
+            render_svg(&data)
         } else {
-            "unknown image format"
-        }
-        .into());
+            Err("unknown image format".into())
+        };
     }
     let (w, h) = reader()?.into_dimensions().map_err(|e| e.to_string())?;
     if w == 0 || h == 0 || w as u64 * h as u64 > MAX_IMAGE_PIXELS {
         return Err(format!("unsupported size {w}x{h}"));
     }
     Ok(reader()?.decode().map_err(|e| e.to_string())?.to_rgba8())
+}
+
+/// Whether `data` starts as an SVG does, after any XML prologue.
+fn looks_like_svg(data: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&data[..data.len().min(1024)]).to_ascii_lowercase();
+    head.contains("<svg")
+}
+
+/// An SVG drawn at its own size, one pixel per CSS pixel, as other
+/// pictures are. Pictures it refers to by file are left out; ones inside
+/// it, as data, are drawn. Text uses the system's fonts.
+fn render_svg(data: &[u8]) -> Result<RgbaImage, String> {
+    use resvg::{tiny_skia, usvg};
+    use std::sync::{Arc, OnceLock};
+    static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    let fonts = FONTS.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    });
+    let mut opt = usvg::Options {
+        fontdb: Arc::clone(fonts),
+        ..usvg::Options::default()
+    };
+    opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    let tree = usvg::Tree::from_data(data, &opt).map_err(|e| format!("SVG: {e}"))?;
+    let size = tree.size().to_int_size();
+    let (w, h) = (size.width(), size.height());
+    if w == 0 || h == 0 || w as u64 * h as u64 > MAX_IMAGE_PIXELS {
+        return Err(format!("unsupported size {w}x{h}"));
+    }
+    let mut pm = tiny_skia::Pixmap::new(w, h).ok_or("SVG: no room to draw it")?;
+    resvg::render(&tree, tiny_skia::Transform::default(), &mut pm.as_mut());
+    let px: Vec<u8> = pm
+        .pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect();
+    RgbaImage::from_raw(w, h, px).ok_or_else(|| "SVG: bad size".into())
 }
 
 #[cfg(test)]
@@ -152,8 +193,46 @@ mod tests {
         let png = dir.path().join("a.png");
         RgbaImage::new(300, 100).save(&png).unwrap();
         assert_eq!(decode_image(&png).unwrap().width(), 300);
+        // SVG, at its own size: a red square, and text in a system font.
         let svg = dir.path().join("b.svg");
-        std::fs::write(&svg, "<svg/>").unwrap();
-        assert!(decode_image(&svg).unwrap_err().contains("SVG"));
+        std::fs::write(
+            &svg,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="20">
+                 <rect width="20" height="20" fill="red"/>
+                 <text x="30" y="15" font-family="sans-serif" font-size="14">cat</text>
+               </svg>"#,
+        )
+        .unwrap();
+        let px = decode_image(&svg).unwrap();
+        assert_eq!((px.width(), px.height()), (120, 20));
+        assert_eq!(px.get_pixel(5, 5).0, [255, 0, 0, 255]);
+        assert!(
+            (30..60).any(|x| (2..18).any(|y| px.get_pixel(x, y).0[3] > 0)),
+            "the text is drawn"
+        );
+        // Found by its content too, whatever its name.
+        let named = dir.path().join("badge");
+        std::fs::copy(&svg, &named).unwrap();
+        assert_eq!(decode_image(&named).unwrap().width(), 120);
+        // A file it refers to is not read.
+        RgbaImage::from_pixel(10, 10, image::Rgba([0, 0, 255, 255]))
+            .save(dir.path().join("secret.png"))
+            .unwrap();
+        let peek = dir.path().join("c.svg");
+        let secret = dir.path().join("secret.png");
+        std::fs::write(
+            &peek,
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
+                     <image href="{}" width="10" height="10"/>
+                   </svg>"#,
+                secret.display()
+            ),
+        )
+        .unwrap();
+        let px = decode_image(&peek).unwrap();
+        assert!(px.pixels().all(|p| p.0[3] == 0), "left out");
+        std::fs::write(&svg, "<svg").unwrap();
+        assert!(decode_image(&svg).unwrap_err().starts_with("SVG"));
     }
 }

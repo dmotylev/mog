@@ -1630,6 +1630,7 @@ dependencies = [
  "image",
  "keybinds",
  "merman",
+ "merman-resvg",
  "rustix",
  "serde",
  "serde_json",
