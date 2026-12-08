@@ -78,8 +78,9 @@ A picture alone in its paragraph is drawn from the file, scaled to the pane:
 ![a gradient, the colour of a ginger cat at sunset](assets/gradient.png)
 
 Pictures in the middle of a sentence, like this ![tiny](assets/gradient.png) one,
-stay as text. Ones on the internet are fetched, in the background, like a
-cat bringing in something from the garden:
+are drawn a line high, as a cat curls up to fit the box. Ones on the
+internet are fetched, in the background, like a cat bringing in something
+from the garden:
 
 ![the same gradient, fetched from GitHub](https://raw.githubusercontent.com/dmotylev/mog/main/assets/gradient.png)
 

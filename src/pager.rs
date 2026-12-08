@@ -221,6 +221,9 @@ pub struct Gfx {
     kitty: bool,
 
     imgs: HashMap<String, Rc<Img>>,
+    /// Where each picture inside text comes from, by its image's id, to
+    /// draw it large when the mouse rests on it.
+    inline_src: HashMap<u32, String>,
     next_id: u32,
 }
 
@@ -243,6 +246,7 @@ impl Gfx {
             bg_ok: false,
             kitty: false,
             imgs: HashMap::new(),
+            inline_src: HashMap::new(),
             next_id: 0,
         }
     }
@@ -310,27 +314,70 @@ impl Gfx {
 }
 
 impl Gfx {
-    /// A picture on the internet: fetched and decoded in the background,
-    /// if fetching is on and it is https.
-    fn remote_picture(&mut self, dest: &str, alt: &str, w: usize) -> Result<Frag, String> {
-        if !self.remote || !crate::remote::is_remote(dest) {
-            return Err(String::new());
-        }
-        let url = dest.trim().to_string();
-        let host = url[8..]
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or_default()
-            .to_string();
-        let key = format!("url {url}");
-        let job = move || crate::remote::fetch(&url).and_then(|p| decode_image(&p));
+    /// The pixels of the picture at `dest`, local or at an https address,
+    /// decoded in the background: with the key they are cached by, or
+    /// `None` while they load. `Err` holds why it cannot be drawn, empty
+    /// for an address not fetched.
+    fn pixels(&mut self, dest: &str) -> Result<Option<(String, crate::jobs::Pixels)>, String> {
+        let (key, name, job): (String, String, Box<dyn FnOnce() -> _ + Send>) =
+            match local_image(dest, &self.dir) {
+                Some(path) => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let key = image_key(&path).map_err(|e| format!("image {name}: {e}"))?;
+                    (
+                        key,
+                        format!("image {name}"),
+                        Box::new(move || decode_image(&path)),
+                    )
+                }
+                None if self.remote && crate::remote::is_remote(dest) => {
+                    let url = dest.trim().to_string();
+                    let host = url[8..]
+                        .split(['/', '?', '#'])
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    let key = format!("url {url}");
+                    let job = move || crate::remote::fetch(&url).and_then(|p| decode_image(&p));
+                    (key, format!("image from {host}"), Box::new(job))
+                }
+                None => return Err(String::new()),
+            };
         match self.jobs.get(&key, job) {
-            None => Err(format!("loading image from {host}…")),
-            Some(Err(e)) => Err(format!("image from {host}: {e}")),
-            Some(Ok(px)) => Ok(self.picture_frag(&key, px, 1.0, w, alt)),
+            None => Ok(None),
+            Some(Err(e)) => Err(format!("{name}: {e}")),
+            Some(Ok(px)) => Ok(Some((key, px))),
         }
     }
 }
+
+impl Gfx {
+    /// The picture inside text with image `id`, as large as it is, scaled
+    /// down to fit `cols` by `rows`: its image and size in cells.
+    fn popup(&mut self, id: u32, cols: usize, rows: usize) -> Option<(Rc<Img>, usize, usize)> {
+        let dest = self.inline_src.get(&id)?.clone();
+        let (key, px) = self.pixels(&dest).ok()??;
+        let (cw, ch, bg) = (self.cw, self.ch, self.bg);
+        let (mut dw, mut dh, _, r) = fit(px.width(), px.height(), 1.0, cols, cw, ch);
+        if r > rows {
+            let k = (rows * ch) as f64 / dh as f64;
+            dw = ((dw as f64 * k) as u32).max(1);
+            dh = ((dh as f64 * k) as u32).max(1);
+        }
+        let (c, r) = ((dw as usize).div_ceil(cw), (dh as usize).div_ceil(ch));
+        let key = format!("{key}\npopup {dw}x{dh} {cw} {ch} {}", hex(bg));
+        let im = self.image(key, move || {
+            scaled(&px, dw, dh, (c * cw) as u32, (r * ch) as u32)
+        });
+        Some((im, c, r))
+    }
+}
+
+/// The widest a picture inside text is drawn, in columns.
+const MAX_INLINE_COLS: usize = 40;
 
 impl Hooks for Gfx {
     fn heading(&mut self, text: &str, level: u8, w: usize) -> Option<Frag> {
@@ -383,19 +430,30 @@ impl Hooks for Gfx {
     }
 
     fn picture(&mut self, dest: &str, alt: &str, w: usize) -> Result<Frag, String> {
-        let Some(path) = local_image(dest, &self.dir) else {
-            return self.remote_picture(dest, alt, w);
-        };
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let key = image_key(&path).map_err(|e| format!("image {name}: {e}"))?;
-        match self.jobs.get(&key, move || decode_image(&path)) {
+        match self.pixels(dest)? {
             None => Err("loading image…".into()),
-            Some(Err(e)) => Err(format!("image {name}: {e}")),
-            Some(Ok(px)) => Ok(self.picture_frag(&key, px, 1.0, w, alt)),
+            Some((key, px)) => Ok(self.picture_frag(&key, px, 1.0, w, alt)),
         }
+    }
+
+    fn inline_picture(&mut self, dest: &str) -> Result<(u32, usize), String> {
+        if !self.on() {
+            return Err(String::new());
+        }
+        let (key, px) = self.pixels(dest)?.ok_or("loading")?;
+        let (cw, ch, bg) = (self.cw, self.ch, self.bg);
+        // As high as a line of text, as wide as that makes it.
+        let dw = (px.width() as usize * ch)
+            .div_ceil(px.height().max(1) as usize)
+            .max(1);
+        let cols = dw.div_ceil(cw).clamp(1, MAX_INLINE_COLS);
+        let dw = dw.min(cols * cw);
+        let key = format!("{key}\ninline {cw} {ch} {}", hex(bg));
+        let im = self.image(key, move || {
+            scaled(&px, dw as u32, ch as u32, (cols * cw) as u32, ch as u32)
+        });
+        self.inline_src.insert(im.id, dest.to_string());
+        Ok((im.id, cols))
     }
 }
 
@@ -468,6 +526,11 @@ pub struct Pager {
     show_changes: bool,
     /// Changed pictures and diagrams shown as they were.
     pics_before: bool,
+    /// The picture inside text the mouse rests on: its line and column,
+    /// and its image's id.
+    hover: Option<(usize, usize, u32)>,
+    /// How many times each picture inside text was placed last frame.
+    inline_placed: HashMap<u32, u32>,
     /// The pictures the file shows, watched with it: when each changed.
     pic_stamps: Vec<(PathBuf, Option<(u64, SystemTime)>)>,
     /// Say how many changes there are after the next layout.
@@ -507,7 +570,7 @@ struct Screen(Arc<Tty>);
 impl Drop for Screen {
     fn drop(&mut self) {
         let _ = self.0.write(
-            b"\x1b[0m\x1b[?2026l\x1b[?25h\x1b[<u\x1b[?2004l\x1b[?2031l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l",
+            b"\x1b[0m\x1b[?2026l\x1b[?25h\x1b[<u\x1b[?2004l\x1b[?2031l\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[?1049l",
         );
     }
 }
@@ -572,6 +635,8 @@ impl Pager {
             show_changes: true,
             pics_before: false,
             pic_stamps: Vec::new(),
+            inline_placed: HashMap::new(),
+            hover: None,
             announce: true,
             at_change: None,
             resume: None,
@@ -655,7 +720,7 @@ impl Pager {
         // Kitty keyboard flag 1 tells Shift+Enter from Enter, and Esc from
         // the start of a sequence; terminals without it ignore the request.
         tty.write(
-            b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2031h\x1b[?2004h\x1b[>1u\x1b[2J",
+            b"\x1b[?1049h\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[?2031h\x1b[?2004h\x1b[>1u\x1b[2J",
         )
         .map_err(|e| e.to_string())?;
         let screen = Screen(Arc::clone(&tty));
@@ -820,10 +885,19 @@ impl Pager {
     fn handle(&mut self, m: Msg, st: &mut Pending, b: &mut Vec<u8>) {
         match m {
             Msg::Input(Event::Key(k)) => {
+                self.hover = None;
                 st.quit |= self.key(k, b);
                 st.redraw = true;
             }
+            // Moving with no button: only a picture to show large, or to
+            // stop showing, needs drawing.
+            Msg::Input(Event::Mouse(m)) if m.button == 35 => {
+                let was = self.hover;
+                self.hover = self.picture_under(m);
+                st.redraw |= self.hover != was;
+            }
             Msg::Input(Event::Mouse(m)) => {
+                self.hover = None;
                 st.quit |= self.mouse(m, b);
                 st.redraw = true;
             }
@@ -1012,6 +1086,14 @@ impl Pager {
                     .flat_map(|l| &l.0.images),
             )
             .map(|p| p.img.id)
+            .chain(
+                std::iter::once(&self.doc)
+                    .chain(self.files.iter().flat_map(|e| &e.laid).map(|l| &l.0))
+                    .flat_map(|f| &f.lines)
+                    .flat_map(|l| &l.cells)
+                    .map(|c| c.st.pic)
+                    .filter(|&id| id != 0),
+            )
             .collect();
         let many = self.gfx.imgs.len() > 128;
         self.gfx.imgs.retain(|_, im| {
@@ -1462,6 +1544,37 @@ impl Pager {
         }
     }
 
+    /// The picture inside text under the mouse, if any.
+    fn picture_under(&self, m: Mouse) -> Option<(usize, usize, u32)> {
+        if self.help || self.list.is_some() || self.edit.is_some() || m.row >= self.body() {
+            return None;
+        }
+        self.inline_on_screen()
+            .into_iter()
+            .find(|&(y, x, _, cols)| y == m.row && (x..x + cols).contains(&m.col))
+            .map(|(y, x, id, _)| (self.line_at(y), x, id))
+    }
+
+    /// The pictures inside text on screen: row, column, image id, and the
+    /// columns of it shown.
+    fn inline_on_screen(&self) -> Vec<(usize, usize, u32, usize)> {
+        let mut out = Vec::new();
+        for y in 0..self.body() {
+            let i = self.line_at(y);
+            let Some(l) = self.doc.lines.get(i).filter(|_| !self.in_picture(i)) else {
+                continue;
+            };
+            let mut x = 0;
+            for c in &l.cells {
+                if c.st.pic != 0 && x < self.cols {
+                    out.push((y, x, c.st.pic, c.w.min(self.cols - x)));
+                }
+                x += c.w;
+            }
+        }
+        out
+    }
+
     fn visible(&self, p: &Placed) -> bool {
         p.line < self.top + self.body() && p.line + p.rows > self.top
     }
@@ -1477,6 +1590,21 @@ impl Pager {
         for p in &self.doc.images {
             if self.visible(p) && !p.img.sent.get() {
                 p.img.transmit(b);
+            }
+        }
+        let inline = self.inline_on_screen();
+        let by_id: HashMap<u32, Rc<Img>> = if inline.is_empty() {
+            HashMap::new()
+        } else {
+            self.gfx
+                .imgs
+                .values()
+                .map(|im| (im.id, Rc::clone(im)))
+                .collect()
+        };
+        for (_, _, id, _) in &inline {
+            if let Some(im) = by_id.get(id).filter(|im| !im.sent.get()) {
+                im.transmit(b);
             }
         }
         b.extend_from_slice(b"\x1b[?2026h\x1b[?25l");
@@ -1561,10 +1689,64 @@ impl Pager {
             );
             now.insert(p.img.id);
         }
+        // The picture the mouse rests on, large, below its line or above.
+        if let Some((line, x, id)) = self.hover
+            && let Some(y) = (0..self.body()).find(|&y| self.line_at(y) == line)
+        {
+            let below = self.body() - y - 1;
+            let room = below.max(y).saturating_sub(1).max(1);
+            if let Some((im, pc, pr)) = self.gfx.popup(id, self.cols.saturating_sub(2).max(1), room)
+            {
+                let top = if pr <= below {
+                    y + 1
+                } else {
+                    y.saturating_sub(pr)
+                };
+                let left = x.min(self.cols.saturating_sub(pc));
+                if !im.sent.get() {
+                    im.transmit(b);
+                }
+                // A clear box, so no text shows through.
+                for r in top..top + pr {
+                    let _ = write!(b, "\x1b[{};{}H\x1b[0m{}", r + 1, left + 1, " ".repeat(pc));
+                }
+                let _ = write!(
+                    b,
+                    "\x1b[{};{}H\x1b_Ga=p,q=2,C=1,i={},p=1,z=1,c={pc},r={pr}\x1b\\",
+                    top + 1,
+                    left + 1,
+                    im.id
+                );
+                now.insert(im.id);
+            }
+        }
         for id in self.placed.difference(&now) {
             let _ = write!(b, "\x1b_Ga=d,d=i,q=2,i={id},p=1\x1b\\");
         }
         self.placed = now;
+        // Pictures inside text: one placement for each time one shows.
+        let mut times: HashMap<u32, u32> = HashMap::new();
+        for &(y, x, id, cols) in &inline {
+            if !by_id.contains_key(&id) {
+                continue;
+            }
+            let k = times.entry(id).or_default();
+            *k += 1;
+            let _ = write!(
+                b,
+                "\x1b[{};{}H\x1b_Ga=p,q=2,C=1,i={id},p={},x=0,y=0,w={},h={ch},c={cols},r=1\x1b\\",
+                y + 1,
+                x + 1,
+                *k + 1,
+                cols * cw,
+            );
+        }
+        for (id, &before) in &self.inline_placed {
+            for k in times.get(id).copied().unwrap_or(0) + 1..=before {
+                let _ = write!(b, "\x1b_Ga=d,d=i,q=2,i={id},p={}\x1b\\", k + 1);
+            }
+        }
+        self.inline_placed = times;
         self.draw_selected_pictures(b);
         self.draw_bottom(b);
         // The cursor rests on the current match, as in vim.
@@ -3920,6 +4102,43 @@ mod tests {
         // From outside the table, rows come whole and rules are left out.
         let got = copied(&mut p, &drag((0, t.line - 2 - top), (3, row(2))));
         assert_eq!(got.0, "Intro text.\n\nName\tQty\napple pie\t3\npear\t10");
+    }
+
+    #[test]
+    fn resting_on_a_picture_in_text() {
+        use crate::layout::{Cell, cells};
+        let mut p = pager(0, vec![]);
+        (p.rows, p.cols) = (10, 40);
+        let mut ln = cells("see ", &Style::default());
+        ln.push(Cell {
+            s: "cat".into(),
+            w: 3,
+            st: Style {
+                pic: 9,
+                hidden: true,
+                ..Style::default()
+            },
+        });
+        ln.extend(cells(" here", &Style::default()));
+        p.doc.lines = vec![
+            Line::default(),
+            Line {
+                cells: ln,
+                ..Line::default()
+            },
+        ];
+        let at = |row, col| Mouse {
+            button: 35,
+            row,
+            col,
+            release: false,
+        };
+        assert_eq!(p.inline_on_screen(), [(1, 4, 9, 3)]);
+        assert_eq!(p.picture_under(at(1, 5)), Some((1, 4, 9)));
+        assert_eq!(p.picture_under(at(1, 7)), None, "past it");
+        assert_eq!(p.picture_under(at(0, 5)), None, "another line");
+        p.help = true;
+        assert_eq!(p.picture_under(at(1, 5)), None, "not over the help");
     }
 
     #[test]
