@@ -200,7 +200,10 @@ Select some text and press `a`. A band opens under it, across the pane:
 write your comment there. `Enter` saves it, `Shift+Enter` starts a new
 line and `Esc` cancels. Comment on as many passages, in as many files, as
 you like. The commented text stays tinted, and clicking a band edits it.
-Saving a comment empty deletes it.
+Each comment is numbered, down the page: the number is in front of the
+text and at the start of its band, so you can tell bands apart. The text
+of the comment you are writing stands out in the colours of the current
+search match. Saving a comment empty deletes it.
 
 | Key | Action |
 | --- | --- |
