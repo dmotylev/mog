@@ -120,9 +120,10 @@ size = 40        # or its share of the split in percent, where those are not set
 reuse = true     # show files in the mog pane already open in the Rex tab
 centre = true    # centre pictures, diagrams and tables; c toggles it
 
-[colours]        # [colors] works too
-highlight = "#ffd628"   # behind commented text
-band = "#aa8700"        # comment bands
+[styles]         # was [colours], which still works
+highlight = "#ffd628"            # behind commented text: a tint
+current = "bold brightwhite red" # the current search match
+selection = "italic reverse"
 
 [keys.page]      # also [keys.list] and [keys.edit]
 send-comments = ["S", "Cmd+S"]   # Cmd+S is Cmd+Shift+s
@@ -133,6 +134,28 @@ A pane opened with `width` or `height` is sized once Rex has laid it out,
 balancing included. Rex keeps the border between panes as a share of the
 split, so with the session open in two Rex windows of different sizes, the
 pane is exact in the one that showed it last and in proportion in the other.
+
+#### Styles
+
+`[styles]` sets how mog marks text, in Git's colour syntax: effects
+(`bold`, `dim`, `italic`, `ul`, `blink`, `reverse`, `strike`), then a text
+colour and a background, each a name (`red`, `brightred`, `normal` for
+none), a number from 0 to 255 or `#rrggbb`, so `normal yellow` is a yellow
+background under the text's own colour. A lone `#rrggbb` is a tint, a
+background mixed into the terminal's own, which is how the defaults look
+right on light and dark themes alike; a lone name, as in Git, colours the
+text.
+
+| Style | Marks | Default |
+| --- | --- | --- |
+| `highlight` | Commented text | `#ffd628` |
+| `band` | Comment bands | `#aa8700` |
+| `editing` | The text of the comment being written | `bold brightwhite red` |
+| `match` | Search matches | `black yellow` |
+| `current` | The current search match | `bold brightwhite red` |
+| `added` | Text new since you last read the file | `#3cc85a` |
+| `removed` | Text gone since then, always struck through | `#e64646` |
+| `selection` | The mouse selection | `reverse` |
 
 #### Keys
 

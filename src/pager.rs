@@ -74,15 +74,6 @@ enum Picked {
 /// that showed it, and the comments.
 type Outgoing<'a> = (usize, String, &'a str, Option<&'a str>, &'a [Note]);
 
-/// Highlighter yellow, behind commented text; comment bands use a darker
-/// shade of it.
-pub const HIGHLIGHT: [u8; 3] = [255, 214, 40];
-/// Behind text that is new since the file was last read.
-const ADDED: [u8; 3] = [60, 200, 90];
-/// Behind text that is gone since then.
-const REMOVED: [u8; 3] = [230, 70, 70];
-pub const HIGHLIGHT_DARK: [u8; 3] = [170, 135, 0];
-
 /// Rows above the first file in the file list.
 const LIST_HEAD: usize = 2;
 
@@ -443,9 +434,8 @@ pub struct Pager {
     /// The change last gone to, and the view it left: near the end of a
     /// page the view cannot reach the change, so this counts on from it.
     at_change: Option<(usize, usize)>,
-    /// Behind commented text, and comment bands.
-    pub highlight: [u8; 3],
-    pub band: [u8; 3],
+    /// How marked text looks.
+    pub styles: crate::styles::Styles,
     /// Open files in list order, and which one is shown.
     files: Vec<Entry>,
     cur: usize,
@@ -536,8 +526,7 @@ impl Pager {
             resume: None,
             args: Vec::new(),
             signalled: false,
-            highlight: HIGHLIGHT,
-            band: HIGHLIGHT_DARK,
+            styles: Default::default(),
             files: vec![first],
             cur: 0,
             prev: 0,
@@ -1469,7 +1458,7 @@ impl Pager {
             .map(|p| tilde(&p))
             .unwrap_or_else(|| "~/.config/mog/config.toml".into());
         lines.push(cells(
-            &format!("Keys and colours can be set in {path};"),
+            &format!("Keys and styles can be set in {path};"),
             &dim,
         ));
         lines.push(cells("mog --print-config shows every setting.", &dim));
@@ -1678,11 +1667,9 @@ impl Pager {
             (to.italic, ";3"),
             (to.under, ";4"),
             (to.strike, ";9"),
-            (to.mark || to.cursor, ";7"),
+            (to.cursor, ";7"),
             (to.hidden, ";8"),
             (to.line && !(self.gfx.fg_ok && self.gfx.bg_ok), ";2"),
-            (to.found == 1, ";30;43"),
-            (to.found == 2, ";1;97;41"),
             (to.accent, ";36"),
         ] {
             if on {
@@ -1704,40 +1691,7 @@ impl Pager {
         if to.removed {
             b.extend_from_slice(b";9");
         }
-        // Added text on green, removed on red, as diffs show them.
-        if (to.added || to.removed) && !(to.band || to.hilite || to.mark || to.found > 0) {
-            let ink = if to.removed { REMOVED } else { ADDED };
-            if self.gfx.bg_ok {
-                let bg = self.gfx.bg;
-                let p = if dark(bg) { 26 } else { 32 };
-                let m = |k: usize| (bg[k] as u32 * (100 - p) + ink[k] as u32 * p + 50) / 100;
-                let _ = write!(b, ";48;2;{};{};{}", m(0), m(1), m(2));
-            } else if to.removed {
-                b.extend_from_slice(b";30;101");
-            } else {
-                b.extend_from_slice(b";30;102");
-            }
-        }
-        // A search match keeps its own colours, in highlighted text too.
-        if (to.band || to.hilite) && !to.code && to.found == 0 {
-            let bg = self.gfx.bg;
-            if self.gfx.bg_ok {
-                // Highlighter yellow over the background; a band is a darker
-                // shade of it, so it reads as the passage's note.
-                let d = dark(bg);
-                let (ink, p) = match (to.hilite, d) {
-                    (true, true) => (self.highlight, 34),
-                    (true, false) => (self.highlight, 60),
-                    (false, _) => (self.band, 30),
-                };
-                let m = |k: usize| (bg[k] as u32 * (100 - p) + ink[k] as u32 * p + 50) / 100;
-                let _ = write!(b, ";48;2;{};{};{}", m(0), m(1), m(2));
-            } else if to.hilite {
-                b.extend_from_slice(b";30;103");
-            } else {
-                b.extend_from_slice(b";100");
-            }
-        }
+        // Code blocks are shaded, under whatever marks their text.
         if to.code && !(to.added || to.removed) {
             let bg = self.gfx.bg;
             if self.gfx.bg_ok {
@@ -1751,6 +1705,24 @@ impl Pager {
                 let _ = write!(b, ";48;2;{};{};{}", mix(bg[0]), mix(bg[1]), mix(bg[2]));
             } else if to.fg.is_none() {
                 b.extend_from_slice(b";33");
+            }
+        }
+        // Then what marks it, the strongest last, as each may set what the
+        // one before did.
+        let st = &self.styles;
+        let bg = self.gfx.bg_ok.then_some(self.gfx.bg);
+        for (on, paint) in [
+            (to.added, &st.added),
+            (to.removed, &st.removed),
+            (to.band, &st.band),
+            (to.hilite, &st.highlight),
+            (to.editing, &st.editing),
+            (to.found == 1, &st.found),
+            (to.found == 2, &st.current),
+            (to.mark, &st.selection),
+        ] {
+            if on {
+                paint.sgr(b, bg);
             }
         }
         b.push(b'm');
@@ -3010,11 +2982,7 @@ fn tint(ln: &Line, from: usize, to: usize, strong: bool) -> Line {
         if let (Some(&a), Some(&e)) = (run.iter().find(real), run.iter().rev().find(real)) {
             for c in &mut out.cells[a..=e] {
                 c.st.hilite = true;
-                // The text of the comment being written: in the colours of
-                // the current search match.
-                if strong {
-                    c.st.found = 2;
-                }
+                c.st.editing |= strong;
             }
         }
     }
@@ -3407,6 +3375,24 @@ mod tests {
         // From outside the table, rows come whole and rules are left out.
         let got = copied(&mut p, &drag((0, t.line - 2 - top), (3, row(2))));
         assert_eq!(got.0, "Intro text.\n\nName\tQty\napple pie\t3\npear\t10");
+    }
+
+    #[test]
+    fn marks_show_in_code_blocks() {
+        let p = pager(0, vec![]);
+        let code = |f: &dyn Fn(&mut Style)| {
+            let mut st = Style {
+                code: true,
+                ..Style::default()
+            };
+            f(&mut st);
+            let mut b = Vec::new();
+            p.sgr(&mut b, &Style::default(), &st);
+            String::from_utf8(b).unwrap()
+        };
+        // Annotated, with the bands hidden: the tint is still there.
+        assert!(code(&|s| s.hilite = true).ends_with(";30;103m"));
+        assert!(code(&|s| s.found = 2).ends_with(";1;97;41m"));
     }
 
     #[test]

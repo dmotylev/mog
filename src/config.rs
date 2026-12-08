@@ -31,18 +31,10 @@ pub struct Config {
     /// Key bindings per mode, replacing the defaults of the actions named.
     #[serde(default)]
     pub keys: crate::keys::KeyConfig,
-    #[serde(default, alias = "colors")]
-    pub colours: Colours,
-}
-
-/// Colours of comments, as `#rrggbb`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Colours {
-    /// Behind commented text.
-    pub highlight: Option<String>,
-    /// Comment bands.
-    pub band: Option<String>,
+    /// How marked text looks, by name, in Git's colour syntax; see
+    /// `crate::styles`. `[colours]` is its old name.
+    #[serde(default, alias = "colours", alias = "colors")]
+    pub styles: std::collections::BTreeMap<String, String>,
 }
 
 /// `#rrggbb`, `rrggbb` or `#rgb` as red, green and blue.
@@ -64,7 +56,22 @@ pub fn hex(s: &str) -> Result<[u8; 3], String> {
 /// default, for `mog --print-config`.
 pub fn sample() -> String {
     use crate::keys::{EDIT, LIST, PAGE, config_section};
-    let hexs = |c: [u8; 3]| format!("\"#{:02x}{:02x}{:02x}\"", c[0], c[1], c[2]);
+    let styles = || {
+        let w = crate::styles::NAMES
+            .iter()
+            .map(|(n, _, v)| n.len() + v.len())
+            .max()
+            .unwrap_or(0);
+        crate::styles::NAMES
+            .iter()
+            .map(|(name, what, value)| {
+                let pad = w - name.len() - value.len();
+                format!("# {name} = \"{value}\"{}  # {what}\n", " ".repeat(pad))
+            })
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    };
     let path = default_path().map_or("~/.config/mog/config.toml".into(), |p| {
         match (home(), p.strip_prefix(home().unwrap_or_default())) {
             (Some(_), Ok(rest)) => format!("~/{}", rest.display()),
@@ -72,7 +79,7 @@ pub fn sample() -> String {
         }
     });
     format!(
-        r#"# mog settings, read from {path}
+        r##"# mog settings, read from {path}
 # (or the file given with --config). Every line here is commented out:
 # uncomment and change what you want. Command-line options win.
 
@@ -86,9 +93,14 @@ pub fn sample() -> String {
 # reuse = true           # show files in the mog pane already open in the Rex tab
 # centre = true          # centre pictures, diagrams and tables; c toggles it
 
-[colours]
-# highlight = {hl}  # behind commented text
-# band = {band}       # comment bands
+[styles]
+# How marked text looks, in Git's colour syntax: effects (bold, dim,
+# italic, ul, blink, reverse, strike), then a text colour and a background,
+# each a name (red, brightred, normal for none), a number from 0 to 255 or
+# #rrggbb, as in "bold white red" or "ul #0000ee"; "normal yellow" is a
+# background only. A lone "#rrggbb" is a tint: a background mixed into your
+# terminal's own, as the defaults are. A lone name, as in Git, colours text.
+{styles}
 
 # Keys, per mode. An action given here loses its default keys, and a key
 # bound here is taken from any other action that had it. One key or a list;
@@ -97,9 +109,8 @@ pub fn sample() -> String {
 
 {page}
 {list}
-{edit}"#,
-        hl = hexs(crate::pager::HIGHLIGHT),
-        band = hexs(crate::pager::HIGHLIGHT_DARK),
+{edit}"##,
+        styles = styles(),
         page = config_section("page", PAGE),
         list = config_section("list", LIST),
         edit = config_section("edit", EDIT),
@@ -145,14 +156,7 @@ pub fn load(explicit: Option<&Path>) -> Result<Config, String> {
         {
             return Err(format!("size: {pct} is not a percent from 10 to 90"));
         }
-        for (name, v) in [
-            ("highlight", &c.colours.highlight),
-            ("band", &c.colours.band),
-        ] {
-            if let Some(v) = v {
-                hex(v).map_err(|e| format!("colours.{name}: {e}"))?;
-            }
-        }
+        c.paints()?;
         Ok(())
     };
     check().map_err(|e| format!("{}: {e}", path.display()))?;
@@ -160,6 +164,14 @@ pub fn load(explicit: Option<&Path>) -> Result<Config, String> {
         c.font = Some(resolve(&font, path.parent().unwrap_or(Path::new("."))));
     }
     Ok(c)
+}
+
+impl Config {
+    /// The styles, with the ones set here in place of the defaults.
+    pub fn paints(&self) -> Result<crate::styles::Styles, String> {
+        crate::styles::Styles::new(self.styles.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .map_err(|e| format!("styles.{e}"))
+    }
 }
 
 fn parse(text: &str) -> Result<Config, String> {
@@ -199,18 +211,17 @@ mod tests {
     fn keys_and_colours() {
         let c = parse("[keys.page]\nquit = \"Q\"\n[colors]\nhighlight = \"#fd2\"\n").unwrap();
         assert!(c.keys.page.contains_key("quit"));
-        assert_eq!(
-            hex(c.colours.highlight.as_deref().unwrap()),
-            Ok([0xff, 0xdd, 0x22])
-        );
+        // The old [colours] and [colors] still work.
+        assert_eq!(c.styles["highlight"], "#fd2");
+        assert!(c.paints().is_ok());
         assert_eq!(hex("aa8700"), Ok([0xaa, 0x87, 0]));
         assert!(hex("#ffd62").is_err() && hex("#gggggg").is_err());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("c.toml");
-        std::fs::write(&path, "[colours]\nband = \"blue\"\n").unwrap();
+        std::fs::write(&path, "[styles]\nband = \"bold blurple\"\n").unwrap();
         let e = load(Some(&path)).unwrap_err();
         assert!(
-            e.ends_with("colours.band: \"blue\" is not a colour like \"#ffd628\""),
+            e.contains("styles.band: \"bold blurple\" is not a style"),
             "{e}"
         );
         std::fs::write(&path, "[keys.page]\nfly = \"f\"\n").unwrap();
@@ -225,7 +236,7 @@ mod tests {
     fn the_sample_is_a_valid_config_that_changes_nothing() {
         let s = sample();
         let c = parse(&s).unwrap();
-        assert!(c.theme.is_none() && c.keys.page.is_empty() && c.colours.highlight.is_none());
+        assert!(c.theme.is_none() && c.keys.page.is_empty() && c.styles.is_empty());
         // Uncommented, every line is valid too, and gives the defaults.
         let open: String = s
             .lines()
@@ -237,10 +248,8 @@ mod tests {
             .collect();
         let c = parse(&open).unwrap();
         assert_eq!(c.centre, Some(true));
-        assert_eq!(
-            hex(c.colours.band.as_deref().unwrap()),
-            Ok(crate::pager::HIGHLIGHT_DARK)
-        );
+        assert_eq!(c.styles.len(), crate::styles::NAMES.len());
+        assert_eq!(c.paints(), Ok(crate::styles::Styles::default()));
         let keys = crate::keys::Keys::new(&c.keys).unwrap();
         assert_eq!(
             keys.page.first(crate::keys::Act::Annotate).as_deref(),
