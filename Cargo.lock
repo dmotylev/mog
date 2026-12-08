@@ -968,6 +968,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "keybinds"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a039c6f55b34108f8ec8caa617cbaa17232ff08ccc9e3d656a41ec974e09d322"
+dependencies = [
+ "bitflags",
+ "smallvec",
+]
+
+[[package]]
 name = "kurbo"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1599,7 +1609,7 @@ dependencies = [
 
 [[package]]
 name = "mog"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "ab_glyph",
  "base64",
@@ -1607,6 +1617,7 @@ dependencies = [
  "comrak",
  "flate2",
  "image",
+ "keybinds",
  "merman",
  "rustix",
  "serde",

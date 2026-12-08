@@ -29,6 +29,12 @@ pub struct Style {
     /// A border, such as a table rule or a quote bar: drawn in a colour
     /// between the text and the background.
     pub line: bool,
+    /// A comment band: a background in a dark highlighter yellow.
+    pub band: bool,
+    /// Text that has a comment: highlighter yellow behind it.
+    pub hilite: bool,
+    /// The cursor in a comment being edited.
+    pub cursor: bool,
     /// A terminal palette colour, 0 to 255.
     pub fg: Option<u8>,
     pub link: Option<Rc<str>>,
@@ -58,6 +64,8 @@ pub struct Line {
     /// Extend the code background to `fill_w` columns.
     pub fill: bool,
     pub fill_w: usize,
+    /// A comment band: filled with the band's tint, not code's.
+    pub band: bool,
     /// Text that is searched but not drawn, such as what did not fit under
     /// a picture.
     pub extra: String,
