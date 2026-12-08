@@ -327,12 +327,19 @@ you, and deletes it when you quit; files of panes closed otherwise go after
 | --- | --- |
 | `#`, `##` and `###` headings | Pictures with letters 2.25, 1.6 and 1.25 times the size of the terminal's text, with the real text underneath so copying still works |
 | ` ```mermaid ` blocks | Pictures rendered by merman, scaled to fit the pane |
-| An image alone in a paragraph | Picture from a local PNG, JPEG, GIF, WebP, BMP or TIFF file |
-| Images inside text, remote images, SVG | `[image: alt]` text; nothing is fetched from the network |
+| An image alone in a paragraph | Picture from a local PNG, JPEG, GIF, WebP, BMP or TIFF file, or one at an https address, fetched in the background |
+| Images inside text, http images, SVG | `[image: alt]` text |
 | Fenced code with a language | Text in syntax colours from the terminal's palette, for the languages [bat](https://github.com/sharkdp/bat) knows |
 | Everything else | Styled text: emphasis, code, links, lists, tasks, quotes, tables |
 
 Headings fall back to text when the font lacks a glyph, for example CJK.
+
+Pictures at https addresses are fetched with the system's `curl`, in the
+background, and kept in `~/.cache/mog/img` for a day. Fetching tells the
+picture's host your address, as a browser would; `remote-images = false`
+in the config turns it off. mog follows only https, redirects included,
+never to an address on your machine or local network, and takes at most
+16 MB and 10 seconds a picture.
 
 Pictures keep text underneath: a heading's words, a diagram's Mermaid source,
 an image's alt text. Search finds it, and selecting across a picture copies
