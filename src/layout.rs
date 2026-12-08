@@ -557,6 +557,28 @@ impl Layouter<'_> {
             }
             NodeValue::Table(t) => self.table(n, &t.alignments, w),
             NodeValue::Paragraph => {
+                if let Some(row) = picture_row(n)
+                    && let Some(hooks) = self.hooks.as_mut()
+                {
+                    // Each drawn, or failing that its text; all as text
+                    // while any is still loading.
+                    let mut items = Vec::new();
+                    for (dest, alt) in &row {
+                        match hooks.picture(dest, alt, w) {
+                            Ok(f) => match f.images.into_iter().next() {
+                                Some(p) => items.push(Ok((p, alt.clone()))),
+                                None => items.push(Err(alt.clone())),
+                            },
+                            Err(note) if note.starts_with("loading") => {
+                                let mut f = text_frag(&cells(&note, &note_style()), w);
+                                f.append(text_frag(&self.inline(n, &Style::default()), w));
+                                return f;
+                            }
+                            Err(_) => items.push(Err(alt.clone())),
+                        }
+                    }
+                    return pictures_in_a_row(items, w, self.centre);
+                }
                 if let Some((dest, alt)) = standalone(n)
                     && let Some(hooks) = self.hooks.as_mut()
                 {
@@ -928,6 +950,100 @@ fn code_frag(code: &str, lang: &str, w: usize) -> Frag {
     f
 }
 
+/// The pictures of a paragraph that holds two or more and nothing else, as
+/// a row of badges does: each possibly a link, with spaces or line breaks
+/// between.
+fn picture_row(n: Node<'_>) -> Option<Vec<(String, String)>> {
+    let mut found = Vec::new();
+    for c in n.children() {
+        let mut inner = c;
+        if let NodeValue::Link(_) = c.data.borrow().value
+            && c.children().count() == 1
+        {
+            inner = c.first_child().unwrap();
+        }
+        match &inner.data.borrow().value {
+            NodeValue::Image(l) => found.push((l.url.clone(), text_of(inner))),
+            NodeValue::Text(t) if t.trim().is_empty() => {}
+            NodeValue::SoftBreak | NodeValue::LineBreak => {}
+            _ => return None,
+        }
+    }
+    (found.len() > 1).then_some(found)
+}
+
+/// Pictures side by side, a column apart, in rows as wide as `w`, the
+/// tallest setting each row's height; one that could not be drawn is its
+/// text. Each row is centred if pictures are.
+fn pictures_in_a_row(items: Vec<Result<(Placed, String), String>>, w: usize, centre: bool) -> Frag {
+    const GAP: usize = 1;
+    // Each item's lines, as wide as it is, and its picture.
+    let parts: Vec<(Vec<Vec<Cell>>, usize, Option<Placed>)> = items
+        .into_iter()
+        .map(|it| match it {
+            Ok((p, alt)) => {
+                let under = Frag::image(p.rows, p.cols, Rc::clone(&p.img), &alt);
+                let lines = under.lines.into_iter().map(|l| l.cells).collect();
+                (lines, p.cols, Some(p))
+            }
+            Err(alt) => {
+                let st = Style {
+                    dim: true,
+                    ..Style::default()
+                };
+                let cs = cells(&format!("[image: {alt}]"), &st);
+                let wide = width(&cs);
+                (vec![cs], wide, None)
+            }
+        })
+        .collect();
+    let mut f = Frag::default();
+    let mut i = 0;
+    while i < parts.len() {
+        // As many as fit, and at least one.
+        let mut n = 1;
+        let mut used = parts[i].1;
+        while i + n < parts.len() && used + GAP + parts[i + n].1 <= w {
+            used += GAP + parts[i + n].1;
+            n += 1;
+        }
+        let row = &parts[i..i + n];
+        let h = row.iter().map(|p| p.0.len()).max().unwrap_or(1);
+        let left = if centre {
+            w.saturating_sub(used) / 2
+        } else {
+            0
+        };
+        let top = f.lines.len();
+        let mut x = left;
+        for (k, (_, wide, pic)) in row.iter().enumerate() {
+            if let Some(p) = pic {
+                f.images.push(Placed {
+                    line: top,
+                    col: x,
+                    ..p.clone()
+                });
+            }
+            x += wide + if k + 1 < n { GAP } else { 0 };
+        }
+        for y in 0..h {
+            let mut ln = cells(&" ".repeat(left), &Style::default());
+            for (k, (lines, wide, _)) in row.iter().enumerate() {
+                let cs = lines.get(y).cloned().unwrap_or_default();
+                let pad = wide.saturating_sub(width(&cs)) + if k + 1 < n { GAP } else { 0 };
+                ln.extend(cs);
+                ln.extend(cells(&" ".repeat(pad), &Style::default()));
+            }
+            f.lines.push(Line {
+                cells: trim_right(ln),
+                ..Line::default()
+            });
+        }
+        i += n;
+    }
+    f
+}
+
 /// The image destination when an image, possibly inside a link, is all the
 /// paragraph holds apart from whitespace.
 fn standalone(n: Node<'_>) -> Option<(String, String)> {
@@ -1294,6 +1410,59 @@ mod tests {
             .layout(40);
             assert_eq!(rec.0.len() == 1, want, "{md:?}: {:?}", rec.0);
         }
+    }
+
+    #[test]
+    fn paragraphs_of_pictures_are_rows() {
+        // Pictures 1 row by 6 columns, but for "bad.png", which fails.
+        struct Badges;
+        impl Hooks for Badges {
+            fn heading(&mut self, _: &str, _: u8, _: usize) -> Option<Frag> {
+                None
+            }
+            fn diagram(&mut self, _: &str, _: usize) -> Result<Frag, String> {
+                Err(String::new())
+            }
+            fn picture(&mut self, dest: &str, _: &str, _: usize) -> Result<Frag, String> {
+                if dest == "bad.png" {
+                    return Err("image bad.png: not found".into());
+                }
+                let img = Rc::new(Img {
+                    id: dest.len() as u32,
+                    sent: Default::default(),
+                    render: Box::new(|| image::RgbaImage::new(1, 1)),
+                });
+                Ok(Frag::image(1, 6, img, ""))
+            }
+        }
+        let lay = |md: &str, w: usize, centre: bool| {
+            Layouter {
+                src: md,
+                hooks: Some(&mut Badges),
+                centre,
+            }
+            .layout(w)
+        };
+        let md = "[![CI](a.png)](https://e.x) ![Release](bb.png)\n![bad](bad.png)\n";
+        let f = lay(md, 40, false);
+        let at: Vec<(usize, usize)> = f.images.iter().map(|p| (p.line, p.col)).collect();
+        assert_eq!(at, [(0, 0), (0, 7)], "side by side, a column apart");
+        assert!(
+            f.lines[0].plain().ends_with("[image: bad]"),
+            "{:?}",
+            f.lines[0].plain()
+        );
+        // Too narrow for all: the next row, below the tallest.
+        let f = lay(md, 14, false);
+        let at: Vec<(usize, usize)> = f.images.iter().map(|p| (p.line, p.col)).collect();
+        assert_eq!(at, [(0, 0), (0, 7)]);
+        assert_eq!(f.lines[1].plain(), "[image: bad]");
+        // Centred, as pictures are.
+        let f = lay("![a](a.png) ![b](bb.png)\n", 40, true);
+        assert_eq!(f.images[0].col, (40 - 13) / 2);
+        // A picture with text beside it is not a row.
+        let f = lay("![a](a.png) and text\n", 40, false);
+        assert!(f.images.is_empty());
     }
 
     #[test]
