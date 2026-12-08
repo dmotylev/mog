@@ -255,7 +255,7 @@ mod tests {
             keys.page.first(crate::keys::Act::Annotate).as_deref(),
             Some("a")
         );
-        assert!(s.contains("# send-comments = \"S\""), "{s}");
+        assert!(s.contains("# send-annotations = \"S\""), "{s}");
     }
 
     #[test]

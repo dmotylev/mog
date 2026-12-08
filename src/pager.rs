@@ -1253,7 +1253,7 @@ impl Pager {
                     .as_ref()
                     .map_or(e.name.clone(), |p| p.display().to_string()),
                 shown: i == self.cur,
-                comments: if i == self.cur {
+                annotations: if i == self.cur {
                     self.notes.len()
                 } else {
                     e.notes.len()
@@ -1637,7 +1637,7 @@ impl Pager {
             groups[keys::section(act)].1.push((k, what));
         }
         groups.push(("In the file list".into(), keys::help(&self.keys.list)));
-        groups.push(("Writing a comment".into(), keys::help(&self.keys.edit)));
+        groups.push(("Writing an annotation".into(), keys::help(&self.keys.edit)));
         groups.push((
             "Mouse".into(),
             keys::MOUSE
@@ -2744,7 +2744,7 @@ impl Pager {
                 parts.push(format!("{key} {what}"));
             }
         }
-        format!(" Your comment. {}.", parts.join(", "))
+        format!(" Your annotation. {}.", parts.join(", "))
     }
 
     /// The Markdown block of page line `i`, in either view.
@@ -2764,14 +2764,14 @@ impl Pager {
     fn annotate(&mut self) {
         let Some(p) = self.picked() else {
             self.message = format!(
-                "select some text, then press {} to comment on it",
+                "select some text, then press {} to annotate it",
                 self.key_for(Act::Annotate)
             );
             return;
         };
         let quote = self.selected_text();
         if quote.trim().is_empty() {
-            self.message = "nothing to comment on there".into();
+            self.message = "nothing to annotate there".into();
             return;
         }
         let end = match p {
@@ -2841,7 +2841,7 @@ impl Pager {
             self.notes[e.note].text = text;
             let n = self.all_notes();
             self.message = format!(
-                "{n} comment{} ready; {} pastes {} into the agent's pane",
+                "{n} annotation{} ready; {} pastes {} into the agent's pane",
                 if n == 1 { "" } else { "s" },
                 self.key_for(Act::Send),
                 if n == 1 { "it" } else { "them" }
@@ -2916,10 +2916,10 @@ impl Pager {
         let n = self.all_notes();
         let (add, show) = (self.key_for(Act::Annotate), self.key_for(Act::Notes));
         self.message = match (n, self.show_notes) {
-            (0, _) => format!("no comments yet: select text and press {add}"),
-            (_, true) => "comments shown".into(),
+            (0, _) => format!("no annotations yet: select text and press {add}"),
+            (_, true) => "annotations shown".into(),
             (_, false) => format!(
-                "{n} comment{} hidden; {show} shows them",
+                "{n} annotation{} hidden; {show} shows them",
                 if n == 1 { "" } else { "s" }
             ),
         };
@@ -2960,14 +2960,15 @@ impl Pager {
         }
         if files.is_empty() {
             self.message = format!(
-                "no comments to send: select text and press {}",
+                "no annotations to send: select text and press {}",
                 self.key_for(Act::Annotate)
             );
             return;
         }
         if files.iter().any(|f| f.3.is_none()) {
             self.message =
-                "this pane was not opened by an agent, so there is nowhere to send comments".into();
+                "this pane was not opened by an agent, so there is nowhere to send annotations"
+                    .into();
             return;
         }
         let mut targets: Vec<(&str, String, Vec<usize>, usize)> = Vec::new();
@@ -2991,7 +2992,7 @@ impl Pager {
             found.sort_by_key(|x| x.0);
             let list: Vec<_> = found.iter().map(|(_, n, l)| (*n, *l)).collect();
             let text = if list.is_empty() {
-                format!("Reviewed {label}: no comments.\n")
+                format!("Reviewed {label}: no annotations.\n")
             } else {
                 notes::prompt(label, &list)
             };
@@ -3047,10 +3048,10 @@ impl Pager {
         self.message = match failed {
             Some(to) => format!("could not paste into {to}; the agent's pane may be closed"),
             None if sent == 0 => {
-                "said you reviewed it, with no comments; press Enter in the agent's pane".into()
+                "said you reviewed it, with no annotations; press Enter in the agent's pane".into()
             }
             None => format!(
-                "pasted {sent} comment{} into the agent's pane; review and press Enter there",
+                "pasted {sent} annotation{} into the agent's pane; review and press Enter there",
                 if sent == 1 { "" } else { "s" }
             ),
         };
@@ -3940,7 +3941,7 @@ mod tests {
         assert!(p.notes.is_empty() && p.bands.is_empty() && p.noted.is_empty());
         // Nowhere to send without an opener.
         assert!(!p.key(press("S"), &mut b));
-        assert!(p.message.contains("no comments"));
+        assert!(p.message.contains("no annotations"));
     }
 
     #[test]
@@ -4090,9 +4091,9 @@ mod tests {
         let all = text(&p);
         for title in [
             "Moving",
-            "Comments",
+            "Annotations",
             "In the file list",
-            "Writing a comment",
+            "Writing an annotation",
             "Mouse",
         ] {
             assert!(all.iter().any(|l| l == title), "{title}");
@@ -4107,7 +4108,10 @@ mod tests {
             "{found:?}"
         );
         assert!(!found.iter().any(|l| l.contains("scroll down")));
-        assert!(found.iter().any(|l| l == "Comments"), "under its heading");
+        assert!(
+            found.iter().any(|l| l == "Annotations"),
+            "under its heading"
+        );
         // Enter keeps the filter; Esc clears it; the help stays.
         assert!(!p.key(press("Enter"), &mut b) && !p.help_typing && p.help);
         assert_eq!(p.help_query, "review");

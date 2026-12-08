@@ -39,11 +39,11 @@ mog --pane path/to/doc.md        # opens a pane on the right, prints its block I
 - Generated Markdown: write it to a file and show the file, or pipe it:
   `some-command | mog --pane`.
 - `mog --list` prints the files open in the mog panes of this tab, one a
-  line: the path, then a tab and any of `shown`, `N unsent comments`,
+  line: the path, then a tab and any of `shown`, `N unsent annotations`,
   `needs review` and `changed since read`. Use it to see whether a file is
   already shown before opening it again, which files wait for the user's
   review, or which to close when you are done with them. `--list --json`
-  gives the same as JSON: `path`, `shown`, `comments`, `review`, `changed`.
+  gives the same as JSON: `path`, `shown`, `annotations`, `review`, `changed`.
 - `mog --close path/to/doc.md` closes one file and leaves the others open.
   `rex block close "$id"`, with the printed ID, closes the pane and all its
   files. Never close your own pane (`$REX_BLOCK`).
@@ -55,23 +55,23 @@ mog --pane path/to/doc.md        # opens a pane on the right, prints its block I
   answer. Use it when you want their feedback on a document, such as a
   plan before you start on it, not every time you show one.
 
-## Comments from the user
+## Annotations from the user
 
-The user can comment on passages in mog and paste them all into your
+The user can annotate passages in mog and paste them all into your
 prompt. They arrive as:
 
 ```text
-Comments on /path/to/doc.md:
+Annotations on /path/to/doc.md:
 
 > the quoted passage
 (lines 12–13)
-the user's comment
+the user's annotation
 ```
 
 Treat each as feedback on that passage of the file: answer it or change
-the file, as the comment asks. A file the user reviewed with nothing to
-say arrives as `Reviewed /path/to/doc.md: no comments.` The line numbers are in the Markdown
-source. "(no longer in the file)" means the text changed after the comment
+the file, as the annotation asks. A file the user reviewed with nothing to
+say arrives as `Reviewed /path/to/doc.md: no annotations.` The line numbers are in the Markdown
+source. "(no longer in the file)" means the text changed after the annotation
 was made.
 
 ## Revising a document
@@ -84,7 +84,7 @@ them, edited in place or written to a copy and renamed over the old file.
 So where it fits, revise the document you showed rather than starting a
 new file: the user then reads just your changes instead of the whole
 document again. If the file is already shown, mog reloads it by itself;
-`mog --pane FILE` brings it to the front. Sending comments marks the file
+`mog --pane FILE` brings it to the front. Sending annotations marks the file
 as read, so your answer to them is what shows as changed.
 
 ## What renders well

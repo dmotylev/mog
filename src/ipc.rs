@@ -45,8 +45,8 @@ pub struct Listed {
     pub path: String,
     /// The one on screen.
     pub shown: bool,
-    /// Comments not sent yet.
-    pub comments: usize,
+    /// Annotations not sent yet.
+    pub annotations: usize,
     /// The agent asked for a review, not done yet.
     pub review: bool,
     /// Changed since the user last read it.
@@ -207,7 +207,7 @@ mod tests {
                 let files = vec![Listed {
                     path: "/tmp/a.md".into(),
                     shown: true,
-                    comments: 2,
+                    annotations: 2,
                     review: true,
                     changed: false,
                 }];
@@ -216,7 +216,7 @@ mod tests {
             _ => panic!("expected a list message"),
         });
         let got = list(&block).unwrap();
-        assert_eq!((got.len(), got[0].comments, got[0].review), (1, 2, true));
+        assert_eq!((got.len(), got[0].annotations, got[0].review), (1, 2, true));
         pager.join().unwrap();
         drop(listening);
         assert!(!socket(&block).exists());
