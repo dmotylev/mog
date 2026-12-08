@@ -1400,6 +1400,21 @@ impl Pager {
             }
             let line = &self.doc.lines[i];
             let mut shown = Cow::Borrowed(line);
+            // Over shaded table rows, the header's rules are shaded with it
+            // and the last one goes to the edge of its row.
+            if self.gfx.fg_ok
+                && self.gfx.bg_ok
+                && let Some((glyph, shade)) = line.edge.shaded()
+            {
+                let mut ln = line.clone();
+                for c in ln.cells.iter_mut().filter(|c| c.st.line) {
+                    if let Some(g) = glyph {
+                        c.s = g.into();
+                    }
+                    c.st.shade = shade;
+                }
+                shown = Cow::Owned(ln);
+            }
             if self.in_picture(i) {
                 // Pictures are transparent, so the text under them is hidden;
                 // the selection tint and the search status stand in for it.
@@ -1970,8 +1985,10 @@ impl Pager {
         }
         if (to.shade > 0 || to.ink > 0) && self.gfx.fg_ok && self.gfx.bg_ok {
             let (f, g) = (self.gfx.fg, self.gfx.bg);
+            // Shades show less on a light background: half again there.
+            let light = !dark(g);
             let m = |p: u8, k: usize| {
-                let p = p as u32;
+                let p = if light { p as u32 * 3 / 2 } else { p as u32 };
                 (g[k] as u32 * (100 - p) + f[k] as u32 * p + 50) / 100
             };
             if to.ink > 0 {
@@ -3709,7 +3726,7 @@ mod tests {
         let mut b = Vec::new();
         p.relayout(&mut b);
         let t = p.doc.tables[0].clone();
-        assert_eq!(t.cols, [(0, 12), (13, 19)]);
+        assert_eq!(t.cols, [(1, 13), (14, 20)]);
         assert_eq!(t.text[1], ["apple pie", "3"]);
         // Rows of text: the header, then apple, then pear.
         let top = p.top;
@@ -3749,10 +3766,10 @@ mod tests {
         let click = |x, y| [m(0, x, y, false), m(0, x, y, true)];
 
         // Inside one cell: characters, and only that cell's.
-        let got = copied(&mut p, &drag((1, row(1)), (5, row(1))));
+        let got = copied(&mut p, &drag((2, row(1)), (6, row(1))));
         assert_eq!(got, ("apple".into(), "copied 1 cell".into()));
-        assert_eq!(p.selected_cols(row(1) + top), Some((1, 5)));
-        let got = copied(&mut p, &drag((1, row(1)), (11, row(1))));
+        assert_eq!(p.selected_cols(row(1) + top), Some((2, 6)));
+        let got = copied(&mut p, &drag((2, row(1)), (12, row(1))));
         assert_eq!(got.0, "apple pie", "stops at the cell's edge");
 
         // Across cells: whole cells, as tab-separated values.
@@ -3761,7 +3778,7 @@ mod tests {
             got,
             ("apple pie\t3\npear\t10".into(), "copied 4 cells".into())
         );
-        assert_eq!(p.selected_cols(row(2) + top), Some((0, 18)));
+        assert_eq!(p.selected_cols(row(2) + top), Some((1, 19)));
 
         // Twice on a cell picks it; on a header, its column; three times, a row.
         let got = copied(&mut p, &[click(15, row(1)), click(15, row(1))].concat());

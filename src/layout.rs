@@ -45,7 +45,7 @@ pub struct Style {
     /// Text of the comment being written.
     pub editing: bool,
     /// A background with this percent of the text colour mixed in, for
-    /// the boxes of the status line.
+    /// the boxes of the status line and the rows of tables.
     pub shade: u8,
     /// A text colour with this percent of the text colour mixed into the
     /// background, for the half blocks that lead into those boxes.
@@ -84,6 +84,37 @@ pub struct Line {
     /// Text that is searched but not drawn, such as what did not fit under
     /// a picture.
     pub extra: String,
+    /// Which of a table's rules this is, if one.
+    pub edge: Edge,
+}
+
+/// A table's rules. Over shaded rows, the first is drawn at the bottom of
+/// its row and the last at the top, against the rows, so no strip of
+/// background shows between; the header's is drawn on its shade, with its
+/// crossings, so the header is one box down to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Edge {
+    #[default]
+    None,
+    /// Above the header.
+    Top,
+    /// Under the header.
+    Head,
+    /// Under the last row.
+    Bottom,
+}
+
+impl Edge {
+    /// How the rule is drawn over shaded rows: the glyph in place of its
+    /// own, if any, and the shade behind it.
+    pub fn shaded(self) -> Option<(Option<&'static str>, u8)> {
+        match self {
+            Edge::None => None,
+            Edge::Top => Some((Some("▁"), 0)),
+            Edge::Head => Some((None, TABLE_SHADES[0])),
+            Edge::Bottom => Some((Some("▔"), 0)),
+        }
+    }
 }
 
 impl Line {
@@ -610,6 +641,16 @@ impl Layouter<'_> {
                     out.extend(self.inline(c, &s));
                     out.extend(cells("]", &s));
                 }
+                // <br> breaks the line, as in table cells, where Markdown
+                // has no other way to.
+                NodeValue::HtmlInline(h)
+                    if matches!(
+                        h.to_ascii_lowercase().replace(' ', "").as_str(),
+                        "<br>" | "<br/>"
+                    ) =>
+                {
+                    out.push(hard_break())
+                }
                 NodeValue::HtmlInline(h) | NodeValue::Raw(h) => {
                     out.extend(cells(&h, &st.with(|s| s.dim = true)))
                 }
@@ -633,7 +674,10 @@ impl Layouter<'_> {
         let mut ws = vec![1usize; n];
         for row in &rows {
             for (i, c) in row.iter().enumerate().take(n) {
-                ws[i] = ws[i].max(width(c));
+                // The widest of its lines, for a cell with <br>s.
+                for part in c.split(|c| c.s == "\n") {
+                    ws[i] = ws[i].max(width(part));
+                }
             }
         }
         // Spaces on each side of a column separator, and at the outer edges,
@@ -645,7 +689,11 @@ impl Layouter<'_> {
             )
         };
         let mut total = (2 * PAD + 1) * n.saturating_sub(1) + 2 * EDGE + ws.iter().sum::<usize>();
-        while total > w {
+        // A table keeps a column clear on each side: terminals paint the
+        // background of the pane's edge columns on into its padding, so
+        // shaded rows there would reach past the rules.
+        let room = w.saturating_sub(2);
+        while total > room {
             // Shrink the widest column.
             let k = (0..n).fold(0, |k, i| if ws[i] > ws[k] { i } else { k });
             if ws[k] <= 3 {
@@ -658,7 +706,7 @@ impl Layouter<'_> {
             line: true,
             ..Style::default()
         };
-        let rule = |line: &str, cross: &str| {
+        let rule = |line: &str, cross: &str, edge: Edge| {
             let parts: Vec<String> = (0..n)
                 .map(|i| {
                     let (l, r) = pad(i);
@@ -667,6 +715,7 @@ impl Layouter<'_> {
                 .collect();
             Line {
                 cells: cells(&parts.join(cross), &dim),
+                edge,
                 ..Line::default()
             }
         };
@@ -687,7 +736,7 @@ impl Layouter<'_> {
                         row.get(i)
                             .map(|c| c.iter().map(|c| c.s.as_str()).collect::<String>())
                             .unwrap_or_default()
-                            .replace('\t', " ")
+                            .replace(['\t', '\n'], " ")
                             .trim()
                             .to_string()
                     })
@@ -700,7 +749,7 @@ impl Layouter<'_> {
             text,
             ..Table::default()
         };
-        f.lines.push(rule("─", "┬"));
+        f.lines.push(rule("─", "┬", Edge::Top));
         for (ri, row) in rows.iter().enumerate() {
             let cols: Vec<Vec<Vec<Cell>>> = (0..n)
                 .map(|i| row.get(i).map(|c| wrap(c, ws[i])).unwrap_or_default())
@@ -727,6 +776,18 @@ impl Layouter<'_> {
                         ln.extend(cells(&" ".repeat(gap - left + r), &Style::default()));
                     }
                 }
+                // Rows are shaded across the table, to read along: the
+                // header most, then body rows in turn, a little and less.
+                let shade = match ri {
+                    0 => TABLE_SHADES[0],
+                    r if r % 2 == 1 => TABLE_SHADES[1],
+                    _ => TABLE_SHADES[2],
+                };
+                let short = total.saturating_sub(width(&ln));
+                ln.extend(cells(&" ".repeat(short), &Style::default()));
+                for c in &mut ln {
+                    c.st.shade = shade;
+                }
                 f.lines.push(Line {
                     cells: ln,
                     ..Line::default()
@@ -734,15 +795,25 @@ impl Layouter<'_> {
             }
             if ri == 0 {
                 // The header's rule is heavy.
-                f.lines.push(rule("━", "┿"));
+                f.lines.push(rule("━", "┿", Edge::Head));
             }
         }
-        f.lines.push(rule("─", "┴"));
+        f.lines.push(rule("─", "┴", Edge::Bottom));
         t.lines = f.lines.len();
         f.tables.push(t);
-        if self.centre { f.centred(total, w) } else { f }
+        if self.centre {
+            f.centred(total, w)
+        } else {
+            let gap = cells(" ", &Style::default());
+            f.prefix(&gap, &gap)
+        }
     }
 }
+
+/// How much of the text colour shades a table's header, odd rows and even
+/// rows, in percent: slightly off the background, as the status line. The
+/// header is as the first row, so its rule runs into that row unbroken.
+const TABLE_SHADES: [u8; 3] = [6, 6, 2];
 
 /// Spaces between a table column and a separator.
 const PAD: usize = 2;
@@ -967,6 +1038,76 @@ mod tests {
     }
 
     #[test]
+    fn table_rows_are_shaded_in_turn() {
+        let f = layout(
+            "| a | b |\n|---|--:|\n| one | 1 |\n| two | 2 |\n| three | 3 |\n",
+            40,
+        );
+        let shades: Vec<Vec<u8>> = f
+            .lines
+            .iter()
+            .map(|l| {
+                // Past the column kept clear on the left.
+                let mut s: Vec<u8> = l.cells[1..].iter().map(|c| c.st.shade).collect();
+                s.dedup();
+                s
+            })
+            .collect();
+        // Rule, header, rule, three rows, rule: each row shaded across.
+        let [h, odd, even] = TABLE_SHADES;
+        assert_eq!(
+            shades,
+            [
+                vec![0],
+                vec![h],
+                vec![0],
+                vec![odd],
+                vec![even],
+                vec![odd],
+                vec![0]
+            ]
+        );
+        let w = |i: usize| width(&f.lines[i].cells);
+        assert!((1..6).all(|i| w(i) == w(0)), "rows as wide as the rules");
+        // The rules know where they are, to be drawn at their row's edge.
+        let edges: Vec<Edge> = f.lines.iter().map(|l| l.edge).collect();
+        assert_eq!(
+            (edges[0], edges[2], edges[6], edges[3]),
+            (Edge::Top, Edge::Head, Edge::Bottom, Edge::None)
+        );
+        assert!(
+            f.lines[0].plain().starts_with(" ─"),
+            "box drawing in the layout"
+        );
+    }
+
+    #[test]
+    fn br_breaks_lines_in_cells() {
+        let f = layout("| A<br>bb | c |\n|---|---|\n| x<BR/>y | z |\n", 40);
+        let text: Vec<String> = f.lines.iter().map(|l| l.plain()).collect();
+        assert!(
+            text[1].trim_start().starts_with("A ") && text[2].contains("bb"),
+            "{text:?}"
+        );
+        assert_eq!(f.tables[0].text[1], ["x y", "z"], "copied as one line");
+    }
+
+    #[test]
+    fn centred_tables_keep_clear_of_the_edges() {
+        let src = "| a | b |\n|---|---|\n| one two three four five six | seven eight nine ten |\n";
+        let f = Layouter {
+            src,
+            hooks: None,
+            centre: true,
+        }
+        .layout(30);
+        for l in &f.lines {
+            let first = l.cells.iter().position(|c| c.s != " ").unwrap_or(0);
+            assert!(first >= 1 && width(&l.cells) <= 29, "{:?}", l.plain());
+        }
+    }
+
+    #[test]
     fn front_matter_is_yaml() {
         let src = "---\nname: mog\ndescription: one two three four five six seven\n---\n\n# Hi\n";
         let f = layout(src, 24);
@@ -998,7 +1139,7 @@ mod tests {
             "Intro *it*\n\n- [x] done\n- [ ] todo\n\n3. three\n4. four\n\n> quote\n\n| a | b |\n|--:|---|\n| 1 | 2 |\n",
             40,
         ));
-        let want = "Intro it\n\n● done\n○ todo\n\n3. three\n4. four\n\n│ quote\n\n────┬────\n a  │  b\n━━━━┿━━━━\n 1  │  2\n────┴────\n";
+        let want = "Intro it\n\n● done\n○ todo\n\n3. three\n4. four\n\n│ quote\n\n ────┬────\n  a  │  b\n ━━━━┿━━━━\n  1  │  2\n ────┴────\n";
         assert_eq!(got, want);
     }
 
@@ -1096,7 +1237,7 @@ mod tests {
             (t.line, t.lines, t.rows.clone()),
             (0, 5, vec![(1, 1), (3, 1)])
         );
-        assert_eq!(t.cols, [(0, 4), (5, 10)]);
+        assert_eq!(t.cols, [(1, 5), (6, 11)], "a column clear on the left");
         assert_eq!(t.text, [["a", "bb"], ["1", "2"]]);
         assert_eq!(
             t.cell_at(2, 6),
