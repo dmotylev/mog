@@ -32,6 +32,9 @@ pub struct File {
     pub notes: Vec<Saved>,
     /// The pane that showed it, where comments go.
     pub from: Option<String>,
+    /// The agent asked for a review that is not done yet.
+    #[serde(default)]
+    pub review: bool,
 }
 
 /// A comment, as saved.
@@ -338,6 +341,7 @@ mod tests {
                     block: 2,
                 }],
                 from: Some("block:1".into()),
+                review: true,
             }],
             cur: 0,
             args: vec!["--theme=forest".into()],

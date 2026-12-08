@@ -82,6 +82,11 @@ struct Cli {
     #[arg(long)]
     close: bool,
 
+    /// Show FILE and ask the user to review it: it is marked until they
+    /// paste its comments, or say they have none, into the agent's pane
+    #[arg(long)]
+    review: bool,
+
     /// Config file [default: ~/.config/mog/config.toml]
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
@@ -280,6 +285,9 @@ fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
     gfx.centre = cfg.centre.unwrap_or(true);
     let mut pager = Pager::new(name, key, load, src, gfx);
     pager.from = std::env::var("MOG_FROM").ok();
+    if cli.review {
+        pager.ask_review();
+    }
     // Rex can bring back a mog in a pane after it restarts, if it shows a
     // file it can read again.
     if let Some(token) = token.filter(|_| !stdin && !cli.delete_file) {
@@ -365,6 +373,7 @@ fn open_pane(
             delete: temp,
             close: false,
             from: std::env::var("REX_BLOCK").ok(),
+            review: cli.review,
         };
         if let Some(block) = reuse_pane(&req) {
             let _ = rex(&["block".into(), "focus".into(), block.clone().into()]);
@@ -494,6 +503,7 @@ fn close_file(cli: &Cli) -> Result<(), String> {
         delete: false,
         close: true,
         from: None,
+        review: false,
     };
     let closed = tab_panes()
         .into_iter()
@@ -624,6 +634,9 @@ fn spawn_pane(
     }
     if temp {
         args.push("--delete-file".into());
+    }
+    if cli.review {
+        args.push("--review".into());
     }
     // The new mog sizes its pane once Rex has laid it out, so this returns
     // at once.

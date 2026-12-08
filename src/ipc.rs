@@ -29,6 +29,9 @@ pub struct Open {
     /// The Rex pane that asked, where comments on the file go.
     #[serde(default)]
     pub from: Option<String>,
+    /// Ask the user to review the file.
+    #[serde(default)]
+    pub review: bool,
 }
 
 /// The socket of the mog in Rex block `block`. Socket paths are short on
@@ -133,6 +136,7 @@ mod tests {
             delete: false,
             close: false,
             from: None,
+            review: false,
         };
         assert!(send(&block, &req));
         match rx.recv().unwrap() {

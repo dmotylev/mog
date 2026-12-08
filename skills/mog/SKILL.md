@@ -45,6 +45,9 @@ mog --pane path/to/doc.md        # opens a pane on the right, prints its block I
 - A placement only applies when a new pane opens; with a mog pane already
   in the tab, the file goes there.
 - `mog --dump 100 FILE` prints the plain text layout, if you need to read it.
+- `--review` asks the user to review the file: mog marks it until they
+  answer. Use it when you want their feedback on a document, such as a
+  plan before you start on it, not every time you show one.
 
 ## Comments from the user
 
@@ -60,7 +63,8 @@ the user's comment
 ```
 
 Treat each as feedback on that passage of the file: answer it or change
-the file, as the comment asks. The line numbers are in the Markdown
+the file, as the comment asks. A file the user reviewed with nothing to
+say arrives as `Reviewed /path/to/doc.md: no comments.` The line numbers are in the Markdown
 source. "(no longer in the file)" means the text changed after the comment
 was made.
 
