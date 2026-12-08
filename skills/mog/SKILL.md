@@ -38,6 +38,12 @@ mog --pane path/to/doc.md        # opens a pane on the right, prints its block I
   not open a new pane per change.
 - Generated Markdown: write it to a file and show the file, or pipe it:
   `some-command | mog --pane`.
+- `mog --list` prints the files open in the mog panes of this tab, one a
+  line: the path, then a tab and any of `shown`, `N unsent comments`,
+  `needs review` and `changed since read`. Use it to see whether a file is
+  already shown before opening it again, which files wait for the user's
+  review, or which to close when you are done with them. `--list --json`
+  gives the same as JSON: `path`, `shown`, `comments`, `review`, `changed`.
 - `mog --close path/to/doc.md` closes one file and leaves the others open.
   `rex block close "$id"`, with the printed ID, closes the pane and all its
   files. Never close your own pane (`$REX_BLOCK`).

@@ -82,9 +82,10 @@ pub enum Msg {
     Signal(i32),
     /// A background job finished.
     Jobs,
-    /// Another mog handed over a file to show or close; a close is answered
-    /// with whether the file was open.
-    Open(Open, Option<Sender<bool>>),
+    /// Another mog handed over a file to show or close, or asked for the
+    /// files open; a close is answered `ok` if the file was open, and a
+    /// list with the files, as JSON.
+    Open(Open, Option<Sender<String>>),
 }
 
 type Loader = Box<dyn Fn() -> Result<String, String>>;
@@ -1114,14 +1115,20 @@ impl Pager {
     }
 
     /// Handles a request from another mog and reports whether to quit.
-    fn request(&mut self, o: Open, answer: Option<Sender<bool>>, b: &mut Vec<u8>) -> bool {
+    fn request(&mut self, o: Open, answer: Option<Sender<String>>, b: &mut Vec<u8>) -> bool {
+        if o.list {
+            if let Some(a) = answer {
+                let _ = a.send(serde_json::to_string(&self.listing()).unwrap_or_default());
+            }
+            return false;
+        }
         if !o.close {
             self.open(o, b);
             return false;
         }
         let found = self.find(&o.path);
         if let Some(a) = answer {
-            let _ = a.send(found.is_some());
+            let _ = a.send(if found.is_some() { "ok" } else { "no" }.into());
         }
         found.is_some_and(|i| self.close(i, b))
     }
@@ -1230,6 +1237,26 @@ impl Pager {
 
     fn bottom_line(&self) -> bool {
         self.typing || !self.message.is_empty() || self.hl || !self.status().is_empty()
+    }
+
+    /// The open files, for `mog --list`.
+    fn listing(&self) -> Vec<crate::ipc::Listed> {
+        (self.files.iter().enumerate())
+            .map(|(i, e)| crate::ipc::Listed {
+                path: e
+                    .key
+                    .as_ref()
+                    .map_or(e.name.clone(), |p| p.display().to_string()),
+                shown: i == self.cur,
+                comments: if i == self.cur {
+                    self.notes.len()
+                } else {
+                    e.notes.len()
+                },
+                review: e.review,
+                changed: self.unread(i),
+            })
+            .collect()
     }
 
     /// Marks the file shown as waiting for the user's review.
@@ -3329,6 +3356,7 @@ mod tests {
                 close: false,
                 from: None,
                 review,
+                list: false,
             }
         };
         let a = file("a.md", false);
@@ -3384,6 +3412,7 @@ mod tests {
                 close: false,
                 from: None,
                 review: false,
+                list: false,
             }
         };
         let (a, bb, c) = (file("a.md"), file("b.md"), file("c.md"));

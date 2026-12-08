@@ -98,6 +98,7 @@ Counts work as in vim: `5j`, `3ctrl-d`.
 | `--new` | With `--pane`, open a pane of its own, which other files do not go to |
 | `--close FILE` | Close FILE in the mog pane of this Rex tab, leaving its other files |
 | `--review` | Show FILE and ask for your review: it is marked until you answer; see below |
+| `--list` | List the files open in the mog panes of this Rex tab, with what there is to know about each; with `--json`, as JSON |
 | `-c`, `--config FILE` | Settings file (default `~/.config/mog/config.toml`) |
 | `--resume ID` | Bring back a mog that Rex closed, as Rex does after a restart; see below |
 | `--print-config` | Print a settings file with every setting, style and key at its default, commented out |
@@ -213,6 +214,7 @@ mog --pane docs/design.md            # show a file beside the agent
 mog --pane=below CHANGES.md          # or below it
 generate-report | mog --pane         # show generated Markdown
 mog --pane --review plan.md          # show a file and ask for a review
+mog --list                           # the files open, one a line
 mog --close notes.md                 # close one file, keep the others
 rex block close "$(mog --pane notes.md)"   # the printed ID closes the pane
 ```

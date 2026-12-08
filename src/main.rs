@@ -82,6 +82,17 @@ struct Cli {
     #[arg(long)]
     close: bool,
 
+    /// List the files open in the mog panes of this Rex tab, one a line:
+    /// its path, then whether it is shown, its unsent comments, whether it
+    /// needs review and whether it changed since the user read it
+    #[arg(long)]
+    list: bool,
+
+    /// With --list, print the files as JSON: path, shown, comments, review
+    /// and changed for each
+    #[arg(long, requires = "list")]
+    json: bool,
+
     /// Show FILE and ask the user to review it: it is marked until they
     /// paste its comments, or say they have none, into the agent's pane
     #[arg(long)]
@@ -178,6 +189,9 @@ fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
     if cli.print_config {
         print!("{}", config::sample());
         return Ok(());
+    }
+    if cli.list {
+        return list_files(cli.json);
     }
     if cli.close {
         return close_file(&cli);
@@ -374,6 +388,7 @@ fn open_pane(
             close: false,
             from: std::env::var("REX_BLOCK").ok(),
             review: cli.review,
+            list: false,
         };
         if let Some(block) = reuse_pane(&req) {
             let _ = rex(&["block".into(), "focus".into(), block.clone().into()]);
@@ -484,6 +499,57 @@ fn reuse_pane(req: &ipc::Open) -> Option<String> {
     tab_panes().into_iter().find(|id| ipc::send(id, req))
 }
 
+/// `mog --list`: the files open in the mog panes of this tab.
+fn list_files(json: bool) -> Result<(), String> {
+    if std::env::var_os("REX_BLOCK").is_none() {
+        return Err("--list only works inside Rex".into());
+    }
+    let files: Vec<ipc::Listed> = tab_panes()
+        .iter()
+        .filter_map(|id| ipc::list(id))
+        .flatten()
+        .collect();
+    if files.is_empty() {
+        return Err("no mog pane is open in this Rex tab".into());
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&files).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    for f in files {
+        println!("{}", listed(&f));
+    }
+    Ok(())
+}
+
+/// A line of `mog --list`: the path, then what there is to know, after a
+/// tab.
+fn listed(f: &ipc::Listed) -> String {
+    let mut what = Vec::new();
+    if f.shown {
+        what.push("shown".to_string());
+    }
+    match f.comments {
+        0 => {}
+        1 => what.push("1 unsent comment".into()),
+        n => what.push(format!("{n} unsent comments")),
+    }
+    if f.review {
+        what.push("needs review".into());
+    }
+    if f.changed {
+        what.push("changed since read".into());
+    }
+    if what.is_empty() {
+        f.path.clone()
+    } else {
+        format!("{}\t{}", f.path, what.join(", "))
+    }
+}
+
 /// `mog --close FILE`: closes FILE in whichever mog pane of the tab has it.
 fn close_file(cli: &Cli) -> Result<(), String> {
     let file = cli
@@ -504,6 +570,7 @@ fn close_file(cli: &Cli) -> Result<(), String> {
         close: true,
         from: None,
         review: false,
+        list: false,
     };
     let closed = tab_panes()
         .into_iter()
@@ -790,6 +857,23 @@ fn fit_pane(spec: &str, block: &str) {
 #[cfg(test)]
 mod rex_tests {
     use super::*;
+
+    #[test]
+    fn list_lines() {
+        let f = |comments, review, shown| ipc::Listed {
+            path: "/p/plan.md".into(),
+            shown,
+            comments,
+            review,
+            changed: false,
+        };
+        assert_eq!(listed(&f(0, false, false)), "/p/plan.md");
+        assert_eq!(
+            listed(&f(2, true, true)),
+            "/p/plan.md\tshown, 2 unsent comments, needs review"
+        );
+        assert_eq!(listed(&f(1, false, false)), "/p/plan.md\t1 unsent comment");
+    }
 
     #[test]
     fn rex_errors() {
