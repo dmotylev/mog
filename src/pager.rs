@@ -1896,6 +1896,13 @@ impl Pager {
         for id in self.placed.drain() {
             let _ = write!(b, "\x1b_Ga=d,d=i,q=2,i={id},p=1\x1b\\");
         }
+        // Pictures inside text, each time one showed.
+        for (id, n) in self.inline_placed.drain() {
+            for k in 1..=n {
+                let _ = write!(b, "\x1b_Ga=d,d=i,q=2,i={id},p={}\x1b\\", k + 1);
+            }
+        }
+        self.hover = None;
         if self.tinted {
             let tint = self.gfx.tint();
             let _ = write!(b, "\x1b_Ga=d,d=i,q=2,i={}\x1b\\", tint.id);
@@ -1912,6 +1919,7 @@ impl Pager {
     fn clear(&mut self, b: &mut Vec<u8>) {
         b.extend_from_slice(b"\x1b[2J");
         self.placed.clear();
+        self.inline_placed.clear();
         for im in self.gfx.imgs.values() {
             im.sent.set(false);
         }
@@ -4139,6 +4147,18 @@ mod tests {
         assert_eq!(p.picture_under(at(0, 5)), None, "another line");
         p.help = true;
         assert_eq!(p.picture_under(at(1, 5)), None, "not over the help");
+    }
+
+    #[test]
+    fn overlays_take_pictures_inside_text_away() {
+        let mut p = pager(0, vec![]);
+        p.inline_placed.insert(9, 2);
+        p.hover = Some((1, 4, 9));
+        let mut b = Vec::new();
+        p.blank(&mut b);
+        let out = String::from_utf8_lossy(&b);
+        assert!(out.contains("i=9,p=2") && out.contains("i=9,p=3"), "{out}");
+        assert!(p.inline_placed.is_empty() && p.hover.is_none());
     }
 
     #[test]
