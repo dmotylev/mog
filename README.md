@@ -82,7 +82,7 @@ some-command | mog
 | `x` | Close the file; closing the last one quits |
 | `o` | Move the file to a Rex pane of its own (also in the list) |
 | `ctrl-l` | Redraw the screen |
-| `?` | Show the keys |
+| `?` | Show the keys, by what they do; `/` there searches them |
 | `q` `ZZ` | Quit |
 
 Counts work as in vim: `5j`, `3ctrl-d`.

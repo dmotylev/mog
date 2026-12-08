@@ -431,6 +431,9 @@ pub struct Pager {
     pasting: bool,
     /// How far the help screen is scrolled.
     help_top: usize,
+    /// What the help screen is filtered by, and whether it is being typed.
+    help_query: String,
+    help_typing: bool,
     /// The version of the shown file last read, where the changes since
     /// start on `base`, and on `doc`.
     old: String,
@@ -531,6 +534,8 @@ impl Pager {
             from: None,
             pasting: false,
             help_top: 0,
+            help_query: String::new(),
+            help_typing: false,
             old,
             changes: Vec::new(),
             change_at: Vec::new(),
@@ -1620,14 +1625,41 @@ impl Pager {
     }
 
     /// The help screen's lines.
+    /// The help screen: the page keys by what they do, then the keys of
+    /// the file list and of a comment being written, and the mouse. With a
+    /// filter, only what matches it, under its headings.
     fn help_lines(&self) -> Vec<Vec<Cell>> {
-        let rows: Vec<(String, &str)> = keys::help(&self.keys.page)
-            .into_iter()
-            .chain(keys::MOUSE.iter().map(|(k, w)| (k.to_string(), *w)))
-            .collect();
-        let key_w = rows
+        let mut groups: Vec<(String, Vec<(String, &str)>)> = keys::SECTIONS
             .iter()
-            .map(|(k, _)| cells(k, &Style::default()).len())
+            .map(|t| (t.to_string(), Vec::new()))
+            .collect();
+        for (k, act, what) in keys::help_rows(&self.keys.page) {
+            groups[keys::section(act)].1.push((k, what));
+        }
+        groups.push(("In the file list".into(), keys::help(&self.keys.list)));
+        groups.push(("Writing a comment".into(), keys::help(&self.keys.edit)));
+        groups.push((
+            "Mouse".into(),
+            keys::MOUSE
+                .iter()
+                .map(|(k, w)| (k.to_string(), *w))
+                .collect(),
+        ));
+        let q = self.help_query.to_lowercase();
+        if !q.is_empty() {
+            for (title, rows) in &mut groups {
+                if !title.to_lowercase().contains(&q) {
+                    rows.retain(|(k, w)| {
+                        k.to_lowercase().contains(&q) || w.to_lowercase().contains(&q)
+                    });
+                }
+            }
+        }
+        groups.retain(|(_, rows)| !rows.is_empty());
+        let key_w = groups
+            .iter()
+            .flat_map(|(_, rows)| rows)
+            .map(|(k, _)| width(&cells(k, &Style::default())))
             .max()
             .unwrap_or(0);
         let accent = Style {
@@ -1635,23 +1667,30 @@ impl Pager {
             accent: true,
             ..Style::default()
         };
-        let mut lines = vec![cells("mog keys", &accent), vec![]];
-        for (k, what) in &rows {
-            let mut ln = cells(
-                &format!("{k:key_w$}   "),
-                &Style {
-                    bold: true,
-                    ..Style::default()
-                },
-            );
-            ln.extend(cells(what, &Style::default()));
-            lines.push(ln);
-        }
-        lines.push(vec![]);
+        let bold = Style {
+            bold: true,
+            ..Style::default()
+        };
         let dim = Style {
             dim: true,
             ..Style::default()
         };
+        let mut lines = vec![cells("mog keys", &accent), vec![]];
+        if groups.is_empty() {
+            lines.push(cells(
+                &format!("No keys match \"{}\".", self.help_query),
+                &dim,
+            ));
+        }
+        for (title, rows) in &groups {
+            lines.push(cells(title, &bold));
+            for (k, what) in rows {
+                let mut ln = cells(&format!("  {k:key_w$}   "), &bold);
+                ln.extend(cells(what, &Style::default()));
+                lines.push(ln);
+            }
+            lines.push(vec![]);
+        }
         let path = crate::config::default_path()
             .map(|p| tilde(&p))
             .unwrap_or_else(|| "~/.config/mog/config.toml".into());
@@ -1660,30 +1699,28 @@ impl Pager {
             &dim,
         ));
         lines.push(cells("mog --print-config shows every setting.", &dim));
+        lines.push(cells("Counts work as in vim, as in 5j or 3ctrl-d.", &dim));
         lines.push(cells(
-            "Counts work as in vim, as in 5j or 3ctrl-d.",
-            &Style {
-                dim: true,
-                ..Style::default()
-            },
-        ));
-        lines.push(cells(
-            if lines.len() + 1 > self.rows {
-                "j k scroll; any other key goes back."
+            if self.help_query.is_empty() {
+                "/ searches the keys; j k scroll; any other key goes back."
             } else {
-                "Press any key to go back."
+                "/ searches again, Esc clears; j k scroll; any other key goes back."
             },
-            &Style {
-                dim: true,
-                ..Style::default()
-            },
+            &dim,
         ));
         lines
     }
 
+    /// Rows the help has for its lines: all, but for a bottom line while a
+    /// search is typed or kept.
+    fn help_rows(&self) -> usize {
+        let bottom = self.help_typing || !self.help_query.is_empty();
+        self.rows.saturating_sub(usize::from(bottom)).max(1)
+    }
+
     /// How far the help can scroll.
     fn help_max(&self) -> usize {
-        self.help_lines().len().saturating_sub(self.rows)
+        self.help_lines().len().saturating_sub(self.help_rows())
     }
 
     fn draw_help(&mut self, b: &mut Vec<u8>) {
@@ -1691,12 +1728,8 @@ impl Pager {
         self.blank(b);
         self.help_top = self.help_top.min(self.help_max());
         let lines = self.help_lines();
-        for (y, cs) in lines
-            .into_iter()
-            .skip(self.help_top)
-            .take(self.rows)
-            .enumerate()
-        {
+        let rows = self.help_rows();
+        for (y, cs) in lines.into_iter().skip(self.help_top).take(rows).enumerate() {
             let _ = write!(b, "\x1b[{};1H", y + 1);
             self.write_line(
                 b,
@@ -1706,6 +1739,31 @@ impl Pager {
                 },
                 self.cols,
             );
+        }
+        if rows < self.rows {
+            let (text, st) = if self.help_typing {
+                (format!("/{}", self.help_query), Style::default())
+            } else {
+                (
+                    format!("keys matching \"{}\"", self.help_query),
+                    Style {
+                        dim: true,
+                        ..Style::default()
+                    },
+                )
+            };
+            let _ = write!(b, "\x1b[{};1H\x1b[0m\x1b[K", self.rows);
+            self.write_line(
+                b,
+                &Line {
+                    cells: cells(&text, &st),
+                    ..Line::default()
+                },
+                self.cols.saturating_sub(1),
+            );
+            if self.help_typing {
+                b.extend_from_slice(b"\x1b[?25h");
+            }
         }
         b.extend_from_slice(b"\x1b[?2026l");
     }
@@ -2369,12 +2427,52 @@ impl Pager {
     /// Handles a key press and reports whether to quit.
     fn key(&mut self, k: KeyInput, b: &mut Vec<u8>) -> bool {
         if self.help {
+            // Typing a search filters the keys as it goes.
+            if self.help_typing {
+                let plain = !k.mods().intersects(Mods::CTRL | Mods::ALT | Mods::SUPER);
+                match k.key() {
+                    Key::Enter => self.help_typing = false,
+                    Key::Esc => {
+                        self.help_typing = false;
+                        self.help_query.clear();
+                    }
+                    Key::Char('c') if k.mods() == Mods::CTRL => {
+                        self.help_typing = false;
+                        self.help_query.clear();
+                    }
+                    Key::Backspace => {
+                        if self.help_query.pop().is_none() {
+                            self.help_typing = false;
+                        }
+                    }
+                    Key::Char(c) if plain => self.help_query.push(c),
+                    _ => {}
+                }
+                self.help_top = 0;
+                return false;
+            }
             // Scroll keys scroll a help taller than the pane.
-            let step = match keys::dispatch(&mut self.keys.page.map, k) {
+            let act = keys::dispatch(&mut self.keys.page.map, k);
+            if self.keys.page.map.is_ongoing() {
+                return false;
+            }
+            let half = self.help_rows() as isize / 2;
+            let step = match act {
                 Some(Act::Down) => 1,
                 Some(Act::Up) => -1,
-                Some(Act::PageDown | Act::HalfDown) => self.rows as isize / 2,
-                Some(Act::PageUp | Act::HalfUp) => -(self.rows as isize / 2),
+                Some(Act::PageDown | Act::HalfDown) => half,
+                Some(Act::PageUp | Act::HalfUp) => -half,
+                Some(Act::Find) => {
+                    self.help_typing = true;
+                    self.help_query.clear();
+                    self.help_top = 0;
+                    return false;
+                }
+                Some(Act::Escape) if !self.help_query.is_empty() => {
+                    self.help_query.clear();
+                    self.help_top = 0;
+                    return false;
+                }
                 _ => 0,
             };
             if step != 0 && self.help_max() > 0 {
@@ -2386,6 +2484,7 @@ impl Pager {
             }
             self.help = false;
             self.help_top = 0;
+            self.help_query.clear();
             self.drawn_top = None;
             self.blank(b);
             return false;
@@ -3974,5 +4073,49 @@ mod tests {
             "q closes the help first"
         );
         assert!(!p.key(press("Z"), &mut b) && p.key(press("Z"), &mut b));
+    }
+
+    #[test]
+    fn help_in_sections_and_searched() {
+        let mut p = pager(10, vec![]);
+        (p.rows, p.cols) = (60, 80);
+        let mut b = Vec::new();
+        let text = |p: &Pager| {
+            p.help_lines()
+                .iter()
+                .map(|l| l.iter().map(|c| c.s.as_str()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        assert!(!p.key(press("?"), &mut b) && p.help);
+        let all = text(&p);
+        for title in [
+            "Moving",
+            "Comments",
+            "In the file list",
+            "Writing a comment",
+            "Mouse",
+        ] {
+            assert!(all.iter().any(|l| l == title), "{title}");
+        }
+        // / filters as it is typed, by key, description or heading.
+        for k in ["/", "r", "e", "v", "i", "e", "w"] {
+            assert!(!p.key(press(k), &mut b));
+        }
+        let found = text(&p);
+        assert!(
+            found.iter().any(|l| l.contains("done reviewing")),
+            "{found:?}"
+        );
+        assert!(!found.iter().any(|l| l.contains("scroll down")));
+        assert!(found.iter().any(|l| l == "Comments"), "under its heading");
+        // Enter keeps the filter; Esc clears it; the help stays.
+        assert!(!p.key(press("Enter"), &mut b) && !p.help_typing && p.help);
+        assert_eq!(p.help_query, "review");
+        assert!(!p.key(press("Esc"), &mut b) && p.help && p.help_query.is_empty());
+        for k in ["/", "x", "y", "z", "q", "Enter"] {
+            assert!(!p.key(press(k), &mut b));
+        }
+        assert!(text(&p).iter().any(|l| l.contains("No keys match")));
+        assert!(!p.key(press("q"), &mut b) && !p.help && p.help_query.is_empty());
     }
 }
