@@ -1,6 +1,6 @@
 [package]
 name = "mog"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A mongrel Markdown pager: picture headings, Mermaid diagrams and images in the terminal, via Kitty graphics. In a Rex pane beside your AI coding agent, it shows you the agent's documents and pastes your comments on them back into its prompt."
@@ -27,6 +27,7 @@ merman = { version = "0.12.1", features = ["png", "system-fonts"] }
 rustix = { version = "1.1.6", features = ["termios", "fs", "stdio", "process"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.156"
+sha2 = "0.11.3"
 signal-hook = "0.4.6"
 tempfile = "3.27.0"
 toml = "1.2.3"
