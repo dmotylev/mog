@@ -58,6 +58,13 @@ fn mood(hour: u8, fed: bool) -> Mood {
 | Sunbeam | glorious | 7 |
 | Your clean laundry | perfect | 11 |
 
+| Habit | When<br>(local time) | What it means for you |
+|:------|:--------------------:|:----------------------|
+| The zoomies | 05:00 | You are awake now. There is no snooze button, and the hallway is a racetrack until further notice. |
+| Knocking things off the table | Whenever you look | Gravity is being tested, again. Your favourite mug is next, and it knows. |
+| Sitting on the keyboard | During calls | Your meeting has a guest speaker.<br>They have opinions about the agenda. |
+| The slow blink | Evenings | You are trusted. Blink back. |
+
 ---
 
 ## A heading so long it has to curl up and wrap in a narrow terminal pane
