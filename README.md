@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/github/license/dmotylev/mog)](LICENSE)
 
 A mongrel Markdown pager for the terminal. Large headings, Mermaid diagrams
-and local images are drawn as pictures with the
+and images, local or on the web, are drawn as pictures with the
 [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/);
 everything else stays ordinary text you can select, copy and search.
 
@@ -327,7 +327,7 @@ you, and deletes it when you quit; files of panes closed otherwise go after
 | --- | --- |
 | `#`, `##` and `###` headings | Pictures with letters 2.25, 1.6 and 1.25 times the size of the terminal's text, with the real text underneath so copying still works |
 | ` ```mermaid ` blocks | Pictures rendered by merman, scaled to fit the pane |
-| An image alone in a paragraph | Picture from a local PNG, JPEG, GIF, WebP, BMP, TIFF or SVG file, or one at an https address, fetched in the background |
+| An image alone in a paragraph, or a row of them, as badges | Picture from a local PNG, JPEG, GIF, WebP, BMP, TIFF or SVG file, or one at an https address, fetched in the background |
 | Images inside text, http images | `[image: alt]` text |
 | Fenced code with a language | Text in syntax colours from the terminal's palette, for the languages [bat](https://github.com/sharkdp/bat) knows |
 | Everything else | Styled text: emphasis, code, links, lists, tasks, quotes, tables |

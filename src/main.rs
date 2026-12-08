@@ -1,5 +1,5 @@
 //! mog pages Markdown in a terminal with kitty graphics: large headings,
-//! Mermaid diagrams and local images are pictures, the rest is text.
+//! Mermaid diagrams and images are pictures, the rest is text.
 
 mod changes;
 mod config;
