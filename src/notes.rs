@@ -185,6 +185,31 @@ pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot 
     if parts.is_empty() {
         parts.extend(found);
     }
+    // Matched on letters and digits, it leaves out the punctuation the
+    // quote starts or ends with, as the dashes of "--font": take it in.
+    let edge = |rev: bool| {
+        let cs: Vec<char> = note.quote.trim().chars().collect();
+        let it: Box<dyn Iterator<Item = &char>> = if rev {
+            Box::new(cs.iter().rev())
+        } else {
+            Box::new(cs.iter())
+        };
+        it.take_while(|c| !c.is_alphanumeric() && !c.is_whitespace())
+            .count()
+    };
+    let found = found.map(|(a, e)| {
+        (
+            widen(f, a, edge(false), false),
+            widen(f, e, edge(true), true),
+        )
+    });
+    if let Some((a, e)) = found
+        && !parts.is_empty()
+    {
+        let k = parts.len() - 1;
+        parts[0].0 = a;
+        parts[k].1 = e;
+    }
     let after = match found {
         Some((_, end)) => end.0,
         // Gone: under the end of its block, or of the page.
@@ -198,6 +223,45 @@ pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot 
         quote: found,
         parts,
     }
+}
+
+/// Position `at` moved over up to `n` punctuation cells next to it on its
+/// line: back, or forward with `fwd`.
+fn widen(f: &Frag, at: (usize, usize), n: usize, fwd: bool) -> (usize, usize) {
+    let Some(line) = f.lines.get(at.0) else {
+        return at;
+    };
+    // Each cell's column, and whether it is punctuation.
+    let mut col = 0;
+    let cols: Vec<(usize, bool)> = line
+        .cells
+        .iter()
+        .map(|c| {
+            let x = col;
+            col += c.w;
+            let p = !c.st.tag
+                && c.s
+                    .chars()
+                    .all(|ch| !ch.is_alphanumeric() && !ch.is_whitespace());
+            (x, p && !c.s.is_empty())
+        })
+        .collect();
+    let Some(k) = cols.iter().position(|&(x, _)| x == at.1) else {
+        return at;
+    };
+    let mut k = k;
+    for _ in 0..n {
+        let next = if fwd {
+            k.checked_add(1)
+        } else {
+            k.checked_sub(1)
+        };
+        match next.and_then(|j| cols.get(j).map(|c| (j, c.1))) {
+            Some((j, true)) => k = j,
+            _ => break,
+        }
+    }
+    (at.0, cols[k].0)
 }
 
 /// The line a band can go under: a table or picture is not split.
@@ -229,7 +293,8 @@ pub fn sup(n: usize) -> String {
 
 /// Puts `label` in front of the stretch from `start` to `end`, or after
 /// it where there is no room in front. It goes into spaces already there
-/// in a table or a full line, and not into pictures. Gives the line and
+/// in a table or a full line, or in a table cell pushes the cell's text
+/// into the padding at its end; and not into pictures. Gives the line and
 /// column from which it pushed the rest of the line along, and how far.
 pub fn tag(
     f: &mut Frag,
@@ -281,6 +346,24 @@ pub fn tag(
         if room && !table {
             ln.cells.splice(k..k, new);
             return Some((start.0, start.1, lw));
+        }
+        if table {
+            // Pushed along within its cell, which gives back as much of the
+            // padding at its end, so the rules stay where they are.
+            let end = ln.cells[k..]
+                .iter()
+                .position(|c| c.st.line)
+                .map_or(ln.cells.len(), |p| k + p);
+            let pad = ln.cells[k..end]
+                .iter()
+                .rev()
+                .take_while(|c| blank(c))
+                .count();
+            if pad >= lw {
+                ln.cells.drain(end - lw..end);
+                ln.cells.splice(k..k, new);
+                return None;
+            }
         }
     }
     // After.
@@ -622,6 +705,46 @@ mod tests {
         // A row on one line is found as before, in one stretch.
         let r = locate(&f, &note("Zoomies | 05:00 | Awake", 0), &|i| f.lines[i].src);
         assert_eq!(r.parts.len(), 1);
+    }
+
+    #[test]
+    fn quotes_keep_their_punctuation() {
+        let src = "| Option | Meaning |\n|---|---|\n| -t, --theme NAME | Theme |\n| --font FILE | Font |\n\nEvery key is optional, and so on.\n";
+        let mut f = page(src, 60);
+        // In front of the dash, not of the letter after it.
+        let n = note("-t, --theme NAME", 0);
+        let (a, e) = locate(&f, &n, &|i| f.lines[i].src).quote.unwrap();
+        let row = f.lines[a.0].plain();
+        assert_eq!(row.chars().nth(a.1), Some('-'), "{row:?}");
+        assert_eq!(row.chars().nth(e.1), Some('E'));
+        let before = f.lines[a.0].plain();
+        assert_eq!(tag(&mut f, a, e, "¹", 60), None);
+        assert_eq!(
+            f.lines[a.0].plain(),
+            before.replacen(" -t,", "¹-t,", 1),
+            "the number in front"
+        );
+        // Begun past a dash: the cell's text moves along to make room.
+        let mut f = page(src, 60);
+        let n = note("t, --theme", 0);
+        let (a, e) = locate(&f, &n, &|i| f.lines[i].src).quote.unwrap();
+        let before = f.lines[a.0].plain();
+        assert_eq!(tag(&mut f, a, e, "³", 60), None);
+        let after = f.lines[a.0].plain();
+        assert!(after.contains("-³t, --theme NAME"), "{after:?}");
+        let rule = |s: &str| s.chars().position(|c| c == '│');
+        assert_eq!(rule(&after), rule(&before), "the rule stays put");
+        assert_eq!(after.chars().count(), before.chars().count());
+        // A column, from its first dash; and a comma at the end.
+        let f = page(src, 60);
+        let col = note("-t, --theme NAME\n--font FILE", 0);
+        let s = locate(&f, &col, &|i| f.lines[i].src);
+        let (a, _) = s.quote.unwrap();
+        assert_eq!(s.parts.len(), 2, "{s:?}");
+        assert_eq!(f.lines[a.0].plain().chars().nth(a.1), Some('-'));
+        let n = note("optional,", 0);
+        let (_, e) = locate(&f, &n, &|i| f.lines[i].src).quote.unwrap();
+        assert_eq!(f.lines[e.0].plain().chars().nth(e.1), Some(','));
     }
 
     #[test]
