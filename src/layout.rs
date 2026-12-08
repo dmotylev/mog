@@ -44,6 +44,12 @@ pub struct Style {
     pub tag: bool,
     /// Text of the comment being written.
     pub editing: bool,
+    /// A background with this percent of the text colour mixed in, for
+    /// the boxes of the status line.
+    pub shade: u8,
+    /// A text colour with this percent of the text colour mixed into the
+    /// background, for the half blocks that lead into those boxes.
+    pub ink: u8,
     /// A terminal palette colour, 0 to 255.
     pub fg: Option<u8>,
     pub link: Option<Rc<str>>,

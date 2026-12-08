@@ -97,9 +97,10 @@ Counts work as in vim: `5j`, `3ctrl-d`.
 | `--size PCT` | With `--pane`, the new pane's share of the split in percent: its width beside, its height above or below (default 50) |
 | `--new` | With `--pane`, open a pane of its own, which other files do not go to |
 | `--close FILE` | Close FILE in the mog pane of this Rex tab, leaving its other files |
+| `--review` | Show FILE and ask for your review: it is marked until you answer; see below |
 | `-c`, `--config FILE` | Settings file (default `~/.config/mog/config.toml`) |
 | `--resume ID` | Bring back a mog that Rex closed, as Rex does after a restart; see below |
-| `--print-config` | Print a settings file with every setting, colour and key at its default, commented out |
+| `--print-config` | Print a settings file with every setting, style and key at its default, commented out |
 | `--dump COLS` | Print the text layout and exit |
 
 ### Settings
@@ -211,6 +212,7 @@ This makes it a way for a coding agent running in Rex to show you a document:
 mog --pane docs/design.md            # show a file beside the agent
 mog --pane=below CHANGES.md          # or below it
 generate-report | mog --pane         # show generated Markdown
+mog --pane --review plan.md          # show a file and ask for a review
 mog --close notes.md                 # close one file, keep the others
 rex block close "$(mog --pane notes.md)"   # the printed ID closes the pane
 ```
@@ -233,6 +235,7 @@ search match. Saving a comment empty deletes it.
 | `a` | Comment on the selected text |
 | `C` | Show or hide the comment bands |
 | `S` | Paste all comments into the agent's pane |
+| `R` | Done reviewing this file: paste its comments, or say there are none |
 
 `S` pastes each file's comments into the Rex pane that showed you the
 file, without pressing Enter there, so you can add to it before sending.
@@ -243,6 +246,21 @@ text is gone is still sent, marked as such.
 
 `Shift+Enter` needs a terminal with the Kitty keyboard protocol, as Rex
 has; elsewhere use `Alt+Enter` or `ctrl-j`.
+
+An agent that wants your feedback, not just to show you something, opens
+the file with `--review`. The file list marks it `review` until you
+answer: by pasting its comments, with `S` or `R`, or with `R` alone, which
+tells the agent you reviewed it with no comments. Review marks and unsent
+comments come back after Rex restarts.
+
+The bottom line says, quietly and only when there is something to say,
+from all files to this one: how many are open and how many of them wait
+for your review, the comments on this file and in all, whether this file
+needs your review, and where you are in it: `━` is what is on screen, `─` what is above and below it.
+
+```text
+3 files  2 to review  1/4 annotations  needs review  ───━━━────
+```
 
 ### See what changed
 

@@ -151,6 +151,8 @@ struct Entry {
     /// The version last read, and where its changes start on `laid`.
     old: String,
     changes: Vec<usize>,
+    /// The agent asked for a review, not done yet.
+    review: bool,
 }
 
 impl Entry {
@@ -171,8 +173,19 @@ impl Entry {
             from: None,
             old: String::new(),
             changes: Vec::new(),
+            review: false,
         }
     }
+}
+
+/// How a part of the status line looks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mark {
+    Quiet,
+    /// Something for the user to do.
+    Act,
+    /// The view's place in the page.
+    Gauge,
 }
 
 /// A comment being written: which note, its text so far, and the cursor
@@ -1187,6 +1200,7 @@ impl Pager {
             if o.from.is_some() {
                 self.from = o.from;
             }
+            self.files[i].review |= o.review;
             return;
         }
         let (load, dir) = match loader(&o.path, o.delete) {
@@ -1200,6 +1214,7 @@ impl Pager {
         let mut e = Entry::new(o.name, key, dir);
         e.old = crate::changes::baseline(e.key.as_deref(), &src);
         e.from = o.from;
+        e.review = o.review;
         e.load = load;
         e.src = src;
         if !o.delete {
@@ -1214,7 +1229,71 @@ impl Pager {
     }
 
     fn bottom_line(&self) -> bool {
-        self.typing || !self.message.is_empty() || self.hl
+        self.typing || !self.message.is_empty() || self.hl || !self.status().is_empty()
+    }
+
+    /// Marks the file shown as waiting for the user's review.
+    pub fn ask_review(&mut self) {
+        if let Some(e) = self.files.get_mut(self.cur) {
+            e.review = true;
+        }
+    }
+
+    /// The right of the bottom line, each part when there is something to
+    /// say: from all files to this one, how many are open and how many of
+    /// them wait for review, the comments here and in all, whether this
+    /// file waits for review, and where the view is in the page.
+    fn status(&self) -> Vec<(String, Mark)> {
+        let n = self.files.len();
+        let mut out = Vec::new();
+        if n > 1 {
+            out.push((format!("{n} files"), Mark::Quiet));
+        }
+        let waiting = self.files.iter().filter(|e| e.review).count();
+        if waiting > 0 {
+            out.push((format!("{waiting} to review"), Mark::Quiet));
+        }
+        let here = self.notes.len();
+        let all = here
+            + (self.files.iter().enumerate())
+                .filter(|&(i, _)| i != self.cur)
+                .map(|(_, e)| e.notes.len())
+                .sum::<usize>();
+        if all > 0 {
+            out.push((format!("{here}/{all} annotations"), Mark::Quiet));
+        }
+        if self.files.get(self.cur).is_some_and(|e| e.review) {
+            out.push(("needs review".to_string(), Mark::Act));
+        }
+        if let Some(g) = self.gauge() {
+            out.push((g, Mark::Gauge));
+        }
+        out
+    }
+
+    /// Where the view is in the page, as ten cells: ━ for what is on
+    /// screen, ─ for what is above and below. None if it all fits.
+    fn gauge(&self) -> Option<String> {
+        const W: usize = 10;
+        let total = self.doc.lines.len();
+        // The page without the bottom line, which this decides on.
+        let body = self.rows.saturating_sub(1).max(1);
+        if total <= body {
+            return None;
+        }
+        let from = (self.top * W / total).min(W - 1);
+        let to = ((self.top + body) * W).div_ceil(total).clamp(from + 1, W);
+        Some(
+            (0..W)
+                .map(|k| {
+                    if (from..to).contains(&k) {
+                        '━'
+                    } else {
+                        '─'
+                    }
+                })
+                .collect(),
+        )
     }
 
     /// Every match in document order, as (line, column).
@@ -1363,7 +1442,12 @@ impl Pager {
         let (text, st) = if self.typing {
             (format!("/{}", self.query), Style::default())
         } else if self.message.is_empty() {
-            (self.search_status(), Style::default())
+            let search = if self.hl {
+                self.search_status()
+            } else {
+                String::new()
+            };
+            (search, Style::default())
         } else {
             (
                 self.message.clone(),
@@ -1374,11 +1458,98 @@ impl Pager {
             )
         };
         let mut cs = cells(&text, &st);
+        let mut right = Vec::new();
+        // Each part in a box of its own, each a shade stronger than the
+        // one before: a gradient that ends at the gauge, in steps small
+        // enough that it falls back to the page as softly as it rose. Without the
+        // terminal's colours, parts are set apart by spaces instead.
+        let boxed = self.gfx.fg_ok && self.gfx.bg_ok;
+        let parts = self.status();
+        let last = parts.len().saturating_sub(1);
+        // Half blocks, each half a step of shade: (left, right) halves. A
+        // right half block takes the left half's shade as its background;
+        // a left one, going down, the right's, so the last can be none.
+        let stripes = |halves: &[(u8, u8)]| -> Vec<Cell> {
+            halves
+                .iter()
+                .flat_map(|&(l, r)| {
+                    let (glyph, shade, ink) = if r >= l { ("▐", l, r) } else { ("▌", r, l) };
+                    cells(
+                        glyph,
+                        &Style {
+                            shade,
+                            ink,
+                            ..Style::default()
+                        },
+                    )
+                })
+                .collect()
+        };
+        for (k, (seg, mark)) in parts.into_iter().enumerate() {
+            let shade = if boxed { 6 + 3 * k as u8 } else { 0 };
+            let st = |dim: bool, accent: bool| Style {
+                dim,
+                accent,
+                shade,
+                ..Style::default()
+            };
+            match (boxed, k) {
+                // Into the first box from the page, in six stripes.
+                (true, 0) => {
+                    right.extend(stripes(&[(1, 2), (3, 4), (5, 6)]));
+                    right.extend(cells(" ", &st(false, false)));
+                }
+                // From the box before, a step at a time.
+                (true, _) => {
+                    let s = shade - 3;
+                    right.extend(stripes(&[(s, s + 1), (s + 1, s + 2)]));
+                }
+                (false, 0) => {}
+                (false, _) => right.extend(cells("  ", &st(false, false))),
+            }
+            match mark {
+                Mark::Quiet => right.extend(cells(&seg, &st(true, false))),
+                Mark::Act => right.extend(cells(&seg, &st(false, true))),
+                Mark::Gauge => {
+                    for c in seg.chars() {
+                        right.extend(cells(&c.to_string(), &st(c != '━', false)));
+                    }
+                }
+            }
+            // Out of the last box into the page again, in six stripes.
+            if boxed && k == last {
+                right.extend(cells(" ", &st(false, false)));
+                let f = |n: u8| (shade as u32 * n as u32 / 6) as u8;
+                right.extend(stripes(&[(f(5), f(4)), (f(3), f(2)), (f(1), 0)]));
+            }
+        }
+        // The status runs to the edge; text alone keeps off the last column.
+        let room = if right.is_empty() || self.typing {
+            self.cols.saturating_sub(1)
+        } else {
+            self.cols
+        };
+        // The status goes while typing a search, where the cursor is at the
+        // end of the line, and if the line is too narrow for it and text.
+        if self.typing || width(&right) + 2 + 8 > room {
+            right.clear();
+        }
+        let gap = if right.is_empty() { 0 } else { 2 };
+        let left = room.saturating_sub(width(&right) + gap);
         if self.typing {
             // Keep the end of a long query, where the cursor is, in view.
-            while width(&cs) >= self.cols && cs.len() > 1 {
+            while width(&cs) > left && cs.len() > 1 {
                 cs.remove(1);
             }
+        } else {
+            while width(&cs) > left {
+                cs.pop();
+            }
+        }
+        if !right.is_empty() {
+            let pad = room - width(&cs) - width(&right);
+            cs.extend(cells(&" ".repeat(pad), &Style::default()));
+            cs.extend(right);
         }
         let _ = write!(b, "\x1b[{};1H\x1b[0m\x1b[K", self.rows);
         self.write_line(
@@ -1387,7 +1558,7 @@ impl Pager {
                 cells: cs,
                 ..Line::default()
             },
-            self.cols.saturating_sub(1),
+            room,
         );
         if self.typing {
             b.extend_from_slice(b"\x1b[?25h");
@@ -1544,7 +1715,12 @@ impl Pager {
                     "{} {}{}",
                     if i == self.cur { '•' } else { ' ' },
                     e.name,
-                    if self.unread(i) { "  (changed)" } else { "" }
+                    match (self.unread(i), e.review) {
+                        (true, true) => "  (changed)  review",
+                        (false, true) => "  review",
+                        (true, false) => "  (changed)",
+                        (false, false) => "",
+                    }
                 ),
                 &Style {
                     bold: i == self.cur,
@@ -1705,6 +1881,26 @@ impl Pager {
                 let _ = write!(b, ";48;2;{};{};{}", mix(bg[0]), mix(bg[1]), mix(bg[2]));
             } else if to.fg.is_none() {
                 b.extend_from_slice(b";33");
+            }
+        }
+        if (to.shade > 0 || to.ink > 0) && self.gfx.fg_ok && self.gfx.bg_ok {
+            let (f, g) = (self.gfx.fg, self.gfx.bg);
+            let m = |p: u8, k: usize| {
+                let p = p as u32;
+                (g[k] as u32 * (100 - p) + f[k] as u32 * p + 50) / 100
+            };
+            if to.ink > 0 {
+                let _ = write!(
+                    b,
+                    ";38;2;{};{};{}",
+                    m(to.ink, 0),
+                    m(to.ink, 1),
+                    m(to.ink, 2)
+                );
+            }
+            if to.shade > 0 {
+                let p = to.shade;
+                let _ = write!(b, ";48;2;{};{};{}", m(p, 0), m(p, 1), m(p, 2));
             }
         }
         // Then what marks it, the strongest last, as each may set what the
@@ -2270,7 +2466,8 @@ impl Pager {
             Act::Pop => return self.pop(self.cur, b),
             Act::Annotate => self.annotate(),
             Act::Notes => self.toggle_notes(),
-            Act::Send => self.send_notes(),
+            Act::Send => self.send_notes(None),
+            Act::Reviewed => self.send_notes(Some(self.cur)),
             Act::NextChange => self.goto_change(true),
             Act::PrevChange => self.goto_change(false),
             Act::Changes => {
@@ -2604,13 +2801,19 @@ impl Pager {
 
     /// Pastes every open file's comments into the pane that showed the
     /// file, without submitting, and forgets them.
-    fn send_notes(&mut self) {
+    /// Pastes the comments on every file, or on file `only`, into the
+    /// panes that showed them. For `only`, with none, it says so: the
+    /// review is done either way.
+    fn send_notes(&mut self, only: Option<usize>) {
         if self.edit.is_some() {
             return;
         }
         // (file index, label, source, opener, notes)
         let mut files: Vec<Outgoing> = Vec::new();
         for (i, e) in self.files.iter().enumerate() {
+            if only.is_some_and(|o| o != i) {
+                continue;
+            }
             let (src, from, notes) = if i == self.cur {
                 (
                     self.src.as_str(),
@@ -2620,7 +2823,7 @@ impl Pager {
             } else {
                 (e.src.as_str(), e.from.as_deref(), e.notes.as_slice())
             };
-            if notes.is_empty() {
+            if notes.is_empty() && only.is_none() {
                 continue;
             }
             let label = e
@@ -2661,7 +2864,11 @@ impl Pager {
                 .collect();
             found.sort_by_key(|x| x.0);
             let list: Vec<_> = found.iter().map(|(_, n, l)| (*n, *l)).collect();
-            let text = notes::prompt(label, &list);
+            let text = if list.is_empty() {
+                format!("Reviewed {label}: no comments.\n")
+            } else {
+                notes::prompt(label, &list)
+            };
             let to = from.expect("checked above");
             match targets.iter_mut().find(|t| t.0 == to) {
                 Some(t) => {
@@ -2702,6 +2909,7 @@ impl Pager {
             } else {
                 self.files[i].notes.clear();
             }
+            self.files[i].review = false;
             // Sent: the version commented on is read, so the agent's
             // answer shows as changes to it.
             self.mark_read(i);
@@ -2712,6 +2920,9 @@ impl Pager {
         self.apply_notes();
         self.message = match failed {
             Some(to) => format!("could not paste into {to}; the agent's pane may be closed"),
+            None if sent == 0 => {
+                "said you reviewed it, with no comments; press Enter in the agent's pane".into()
+            }
             None => format!(
                 "pasted {sent} comment{} into the agent's pane; review and press Enter there",
                 if sent == 1 { "" } else { "s" }
@@ -2742,6 +2953,7 @@ impl Pager {
                     source: self.source,
                     notes: self.notes.iter().map(Saved::from).collect(),
                     from: self.from.clone(),
+                    review: e.review,
                 }
             } else {
                 File {
@@ -2750,6 +2962,7 @@ impl Pager {
                     source: e.source,
                     notes: e.notes.iter().map(Saved::from).collect(),
                     from: e.from.clone(),
+                    review: e.review,
                 }
             };
             st.files.push(f);
@@ -2804,6 +3017,7 @@ impl Pager {
             e.source = f.source;
             e.notes = f.notes.iter().map(Note::from).collect();
             e.from = f.from.clone();
+            e.review = f.review;
             if k < st.cur {
                 before.push(e);
             } else {
@@ -2811,7 +3025,10 @@ impl Pager {
             }
         }
         self.cur = before.len();
-        let first = std::mem::take(&mut self.files);
+        let mut first = std::mem::take(&mut self.files);
+        for e in &mut first {
+            e.review = cur.review;
+        }
         self.files = before.into_iter().chain(first).chain(after).collect();
         self.prev = self.cur;
     }
@@ -3100,6 +3317,60 @@ mod tests {
     }
 
     #[test]
+    fn reviews_and_counts_in_the_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, review: bool| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("# {name}\n\nSome text here.\n")).unwrap();
+            Open {
+                path,
+                name: name.into(),
+                delete: false,
+                close: false,
+                from: None,
+                review,
+            }
+        };
+        let a = file("a.md", false);
+        let (load, _) = loader(&a.path, false).unwrap();
+        let src = load().unwrap();
+        let mut p = Pager::new("a.md".into(), a.path.canonicalize().ok(), load, src, gfx());
+        (p.rows, p.cols) = (10, 60);
+        let mut b = Vec::new();
+        p.relayout(&mut b);
+        assert!(
+            p.status().is_empty() && !p.bottom_line(),
+            "one file, nothing to say"
+        );
+        p.open(file("b.md", true), &mut b);
+        let segs = |p: &Pager| p.status().into_iter().map(|s| s.0).collect::<Vec<_>>();
+        assert_eq!(segs(&p), ["2 files", "1 to review", "needs review"]);
+        assert_eq!(p.status()[2].1, Mark::Act, "this file waits for the user");
+        p.notes.push(Note {
+            quote: "Some".into(),
+            text: "why?".into(),
+            block: 1,
+        });
+        p.switch(0, &mut b);
+        assert_eq!(segs(&p), ["2 files", "1 to review", "0/1 annotations"]);
+        // A long page: where the view is.
+        p.src = "line\n\n".repeat(40);
+        p.relayout(&mut b);
+        assert_eq!(p.gauge().as_deref(), Some("━━────────"));
+        p.scroll(1000);
+        assert_eq!(p.gauge().as_deref(), Some("────────━━"));
+        // Asked again for a file already open: it waits again.
+        p.files[1].review = false;
+        p.open(file("b.md", true), &mut b);
+        assert!(p.files[1].review && p.cur == 1);
+        // Done with no agent pane to tell: it stays.
+        assert!(!p.key(press("R"), &mut b));
+        assert!(p.files[1].review && p.message.contains("not opened by an agent"));
+        // Saved for resuming.
+        assert!(p.resume_state().files.iter().any(|f| f.review));
+    }
+
+    #[test]
     fn files_open_switch_and_close() {
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str| {
@@ -3112,6 +3383,7 @@ mod tests {
                 delete: false,
                 close: false,
                 from: None,
+                review: false,
             }
         };
         let (a, bb, c) = (file("a.md"), file("b.md"), file("c.md"));
@@ -3237,12 +3509,13 @@ mod tests {
                 text: String::new(),
             }],
         );
+        // A row goes to the bottom line, which shows where the view is.
         p.top = 3;
         let mut b = Vec::new();
         p.draw(&mut b);
         let s = String::from_utf8_lossy(&b);
         assert!(
-            s.contains("\x1b[1;1H\x1b_Ga=p,q=2,C=1,i=7,p=1,x=0,y=90,w=40,h=225,c=2,r=5"),
+            s.contains("\x1b[1;1H\x1b_Ga=p,q=2,C=1,i=7,p=1,x=0,y=90,w=40,h=180,c=2,r=4"),
             "{s:?}"
         );
         p.top = 12;
@@ -3649,10 +3922,10 @@ mod tests {
             (&["5", "j"], 7),
             (&["k"], 6),
             (&["g", "g"], 0),
-            (&["G"], 95),
-            (&["g", "w", "g"], 95),
-            (&["Ctrl+u"], 93),
-            (&["1", "0", "k"], 83),
+            (&["G"], 96),
+            (&["g", "w", "g"], 96),
+            (&["Ctrl+u"], 94),
+            (&["1", "0", "k"], 84),
         ] {
             for k in keys {
                 assert!(!p.key(press(k), &mut b));

@@ -34,6 +34,7 @@ pub enum Act {
     Annotate,
     Notes,
     Send,
+    Reviewed,
     NextChange,
     PrevChange,
     Changes,
@@ -132,6 +133,11 @@ pub const PAGE: Table = &[
         Act::Send,
         "paste all comments into the agent's pane",
     ),
+    (
+        &["R"],
+        Act::Reviewed,
+        "done reviewing this file: paste its comments, or say there are none",
+    ),
     (&["?"], Act::Help, "show this help"),
     (&["q", "Z Z", "Ctrl+c"], Act::Quit, "quit"),
 ];
@@ -211,6 +217,7 @@ const NAMES: &[(&str, Act)] = &[
     ("comment", Act::Annotate),
     ("toggle-comments", Act::Notes),
     ("send-comments", Act::Send),
+    ("reviewed", Act::Reviewed),
     ("next", Act::ListNext),
     ("prev", Act::ListPrev),
     ("show", Act::Pick),
