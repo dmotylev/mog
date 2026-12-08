@@ -440,6 +440,8 @@ pub struct Pager {
     changes: Vec<usize>,
     change_at: Vec<usize>,
     show_changes: bool,
+    /// Changed pictures and diagrams shown as they were.
+    pics_before: bool,
     /// Say how many changes there are after the next layout.
     announce: bool,
     /// Coming back after Rex restarts, when Rex offers it, and the options
@@ -540,6 +542,7 @@ impl Pager {
             changes: Vec::new(),
             change_at: Vec::new(),
             show_changes: true,
+            pics_before: false,
             announce: true,
             at_change: None,
             resume: None,
@@ -863,11 +866,8 @@ impl Pager {
     fn relayout(&mut self, b: &mut Vec<u8>) {
         let (anchor, delta) = self.restore.take().unwrap_or_else(|| self.anchor());
         let centre = self.gfx.centre;
-        let hooks: Option<&mut dyn Hooks> = if self.gfx.on() {
-            Some(&mut self.gfx)
-        } else {
-            None
-        };
+        let on = self.gfx.on();
+        let hooks: Option<&mut dyn Hooks> = if on { Some(&mut self.gfx) } else { None };
         self.sel = None; // positions refer to the old layout
         self.block = None;
         self.dragging = false;
@@ -908,6 +908,22 @@ impl Pager {
                 }
                 .layout(w)
             };
+            let key = self.key_for(Act::Flip);
+            let gfx = &mut self.gfx;
+            let mut draw = |s: &str| {
+                let hooks: Option<&mut dyn Hooks> = if on { Some(&mut *gfx) } else { None };
+                Layouter {
+                    src: s,
+                    hooks,
+                    centre,
+                }
+                .layout(w)
+            };
+            let pics = (!self.source).then_some(crate::changes::Pics {
+                before: self.pics_before,
+                key,
+                lay: &mut draw,
+            });
             self.changes = mark(
                 &mut self.base,
                 &units,
@@ -916,6 +932,7 @@ impl Pager {
                 w,
                 !self.source,
                 &lay,
+                pics,
             );
         }
         if std::mem::take(&mut self.announce) {
@@ -1282,7 +1299,8 @@ impl Pager {
             out.push((format!("{n} files"), Mark::Quiet));
         }
         let waiting = self.files.iter().filter(|e| e.review).count();
-        if waiting > 0 {
+        // With one file open, "needs review" says it all.
+        if waiting > 0 && n > 1 {
             out.push((format!("{waiting} to review"), Mark::Quiet));
         }
         let here = self.notes.len();
@@ -2622,6 +2640,20 @@ impl Pager {
                         format!("changes hidden; {} shows them", self.key_for(Act::Changes));
                 }
             }
+            Act::Flip => {
+                if !self.base.lines.iter().any(|l| l.flip) {
+                    self.message = "no picture or diagram changed".into();
+                } else {
+                    self.pics_before = !self.pics_before;
+                    self.relayout(b);
+                    self.message = if self.pics_before {
+                        "changed pictures as they were"
+                    } else {
+                        "changed pictures as they are"
+                    }
+                    .into();
+                }
+            }
             Act::MarkRead => {
                 self.mark_read(self.cur);
                 self.relayout(b);
@@ -3487,6 +3519,10 @@ mod tests {
             p.status().is_empty() && !p.bottom_line(),
             "one file, nothing to say"
         );
+        p.files[0].review = true;
+        let only: Vec<String> = p.status().into_iter().map(|s| s.0).collect();
+        assert_eq!(only, ["needs review"], "one file: no count");
+        p.files[0].review = false;
         p.open(file("b.md", true), &mut b);
         let segs = |p: &Pager| p.status().into_iter().map(|s| s.0).collect::<Vec<_>>();
         assert_eq!(segs(&p), ["2 files", "1 to review", "needs review"]);
