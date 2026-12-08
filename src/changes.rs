@@ -692,8 +692,9 @@ pub struct Pics<'a> {
     pub lay: &'a mut dyn FnMut(&str) -> Frag,
 }
 
-/// The line above a changed picture, at column `col`.
-fn flip_line(col: usize, src: usize, pics: &Pics) -> Line {
+/// The line above a changed picture: centred in `w` if the picture is,
+/// else at its left edge, `col`.
+fn flip_line(col: usize, centred: bool, w: usize, src: usize, pics: &Pics) -> Line {
     let (text, st) = if pics.before {
         (
             format!(
@@ -718,8 +719,14 @@ fn flip_line(col: usize, src: usize, pics: &Pics) -> Line {
             },
         )
     };
+    let text = crate::layout::cells(&text, &st);
+    let col = if centred {
+        w.saturating_sub(crate::layout::width(&text)) / 2
+    } else {
+        col
+    };
     let mut cells = crate::layout::cells(&" ".repeat(col), &Style::default());
-    cells.extend(crate::layout::cells(&text, &st));
+    cells.extend(text);
     Line {
         cells,
         src,
@@ -897,14 +904,13 @@ pub fn mark(
                     }
                     swapped.push((ti, t));
                 } else if let Some(pics) = pics.as_mut().filter(|_| in_picture(&r)) {
-                    let col = new
-                        .images
-                        .iter()
-                        .filter(|p| r.contains(&p.line))
-                        .map(|p| p.col)
-                        .min()
-                        .unwrap_or(0);
-                    out.push(flip_line(col, j, pics));
+                    let here: Vec<_> = new.images.iter().filter(|p| r.contains(&p.line)).collect();
+                    let col = here.iter().map(|p| p.col).min().unwrap_or(0);
+                    // Centred as the picture is: the same space on each side.
+                    let centred = here.iter().any(|p| {
+                        p.col > 0 && (w.saturating_sub(p.col + p.cols)).abs_diff(p.col) <= 1
+                    });
+                    out.push(flip_line(col, centred, w, j, pics));
                     if pics.before {
                         let mut o = (pics.lay)(&old_units[*oi]);
                         let at = out.len();
