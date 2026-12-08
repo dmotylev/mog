@@ -1,7 +1,8 @@
 //! Lets `mog --pane` hand a file to a mog already showing files in a Rex
 //! pane. Each such mog listens on a private Unix socket named after its
 //! block ID; a request is one JSON line. The reply `ok` means the file was
-//! taken, or for a close, that it was open and is closed now.
+//! taken, or for a close, that it was open and is closed now; a list is
+//! answered with the files, as a line of JSON.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -32,6 +33,24 @@ pub struct Open {
     /// Ask the user to review the file.
     #[serde(default)]
     pub review: bool,
+    /// List the files open instead; the path is not used.
+    #[serde(default)]
+    pub list: bool,
+}
+
+/// An open file, as `mog --list` reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Listed {
+    /// Its path, or its name for piped input.
+    pub path: String,
+    /// The one on screen.
+    pub shown: bool,
+    /// Comments not sent yet.
+    pub comments: usize,
+    /// The agent asked for a review, not done yet.
+    pub review: bool,
+    /// Changed since the user last read it.
+    pub changed: bool,
 }
 
 /// The socket of the mog in Rex block `block`. Socket paths are short on
@@ -86,14 +105,20 @@ pub fn listen(block: &str, tx: Sender<Msg>) -> std::io::Result<Listening> {
             let Ok(req) = serde_json::from_str::<Open>(&line) else {
                 continue;
             };
-            // A close waits for the pager, which knows whether it has the file.
+            // A close or a list waits for the pager, which knows its files.
             let (done, answer) = std::sync::mpsc::channel();
-            let close = req.close;
-            if tx.send(Msg::Open(req, close.then_some(done))).is_err() {
+            let wait = req.close || req.list;
+            if tx.send(Msg::Open(req, wait.then_some(done))).is_err() {
                 return;
             }
-            let ok = !close || answer.recv_timeout(Duration::from_secs(2)) == Ok(true);
-            let _ = (&conn).write_all(if ok { b"ok\n" } else { b"no\n" });
+            let reply = if wait {
+                answer
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or_else(|_| "no".into())
+            } else {
+                "ok".into()
+            };
+            let _ = (&conn).write_all(format!("{reply}\n").as_bytes());
         }
     });
     Ok(Listening(path))
@@ -101,24 +126,35 @@ pub fn listen(block: &str, tx: Sender<Msg>) -> std::io::Result<Listening> {
 
 /// Hands `req` to the mog in `block`; true if it took it.
 pub fn send(block: &str, req: &Open) -> bool {
-    send_to(&socket(block), req)
+    ask(&socket(block), req).is_some_and(|r| r == "ok")
 }
 
-fn send_to(path: &Path, req: &Open) -> bool {
-    let Ok(mut conn) = UnixStream::connect(path) else {
-        return false;
+/// The files open in the mog in `block`, if it answers.
+pub fn list(block: &str) -> Option<Vec<Listed>> {
+    let req = Open {
+        path: PathBuf::new(),
+        name: String::new(),
+        delete: false,
+        close: false,
+        from: None,
+        review: false,
+        list: true,
     };
+    serde_json::from_str(&ask(&socket(block), &req)?).ok()
+}
+
+/// Sends `req` to the socket at `path` and gives its reply, without the
+/// newline.
+fn ask(path: &Path, req: &Open) -> Option<String> {
+    let mut conn = UnixStream::connect(path).ok()?;
     let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
-    let Ok(mut msg) = serde_json::to_string(req) else {
-        return false;
-    };
+    let mut msg = serde_json::to_string(req).ok()?;
     msg.push('\n');
-    if conn.write_all(msg.as_bytes()).is_err() {
-        return false;
-    }
+    conn.write_all(msg.as_bytes()).ok()?;
     let mut reply = String::new();
-    BufReader::new(&conn).read_line(&mut reply).is_ok() && reply == "ok\n"
+    BufReader::new(&conn).read_line(&mut reply).ok()?;
+    reply.strip_suffix('\n').map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -137,6 +173,7 @@ mod tests {
             close: false,
             from: None,
             review: false,
+            list: false,
         };
         assert!(send(&block, &req));
         match rx.recv().unwrap() {
@@ -148,17 +185,38 @@ mod tests {
             close: true,
             ..req.clone()
         };
-        let pager = std::thread::spawn(move || match rx.recv().unwrap() {
-            Msg::Open(got, Some(answer)) => {
-                assert!(got.close);
-                answer.send(false).unwrap();
+        let pager = std::thread::spawn(move || {
+            match rx.recv().unwrap() {
+                Msg::Open(got, Some(answer)) => {
+                    assert!(got.close);
+                    answer.send("no".into()).unwrap();
+                }
+                _ => panic!("expected a close message"),
             }
-            _ => panic!("expected a close message"),
+            rx
         });
         assert!(
             !send(&block, &close),
             "a file that is not open is not closed"
         );
+        let rx = pager.join().unwrap();
+        // A list is answered with the files.
+        let pager = std::thread::spawn(move || match rx.recv().unwrap() {
+            Msg::Open(got, Some(answer)) => {
+                assert!(got.list);
+                let files = vec![Listed {
+                    path: "/tmp/a.md".into(),
+                    shown: true,
+                    comments: 2,
+                    review: true,
+                    changed: false,
+                }];
+                answer.send(serde_json::to_string(&files).unwrap()).unwrap();
+            }
+            _ => panic!("expected a list message"),
+        });
+        let got = list(&block).unwrap();
+        assert_eq!((got.len(), got[0].comments, got[0].review), (1, 2, true));
         pager.join().unwrap();
         drop(listening);
         assert!(!socket(&block).exists());
