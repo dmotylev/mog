@@ -55,6 +55,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
+name = "anstyle-git"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7aa374ada4149835aa914ef908ed488d9ef16383186a7413f506b03e58706e3a"
+dependencies = [
+ "anstyle",
+]
+
+[[package]]
 name = "anstyle-parse"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1612,6 +1621,8 @@ name = "mog"
 version = "0.5.0"
 dependencies = [
  "ab_glyph",
+ "anstyle",
+ "anstyle-git",
  "base64",
  "clap",
  "comrak",

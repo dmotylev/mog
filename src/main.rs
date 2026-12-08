@@ -14,6 +14,7 @@ mod notes;
 mod pager;
 mod raster;
 mod resume;
+mod styles;
 mod term;
 
 use std::ffi::OsString;
@@ -85,7 +86,7 @@ struct Cli {
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
 
-    /// Print a config file with every setting, key and colour at its
+    /// Print a config file with every setting, key and style at its
     /// default, commented out, and exit
     #[arg(long)]
     print_config: bool,
@@ -177,6 +178,7 @@ fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
         return close_file(&cli);
     }
     let cfg = config::load(cli.config.as_deref())?;
+    let styles = cfg.paints()?;
     cli.size = cli.size.or(cfg.size);
     cli.width = cli.width.or(cfg.width);
     cli.height = cli.height.or(cfg.height);
@@ -297,12 +299,7 @@ fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
         std::thread::spawn(move || fit_pane(&spec, &me));
     }
     pager.keys = keys::Keys::new(&cfg.keys)?;
-    if let Some(c) = &cfg.colours.highlight {
-        pager.highlight = config::hex(c)?;
-    }
-    if let Some(c) = &cfg.colours.band {
-        pager.band = config::hex(c)?;
-    }
+    pager.styles = styles;
     if let Some(p) = cli.file.as_ref().filter(|_| !stdin && !cli.delete_file) {
         pager.watch(p.clone());
     }
