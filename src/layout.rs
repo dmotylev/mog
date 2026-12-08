@@ -26,6 +26,9 @@ pub struct Style {
     /// Kept in the terminal for copying but not drawn (SGR 8), as text
     /// under a transparent picture is.
     pub hidden: bool,
+    /// A picture in a line of text, one line high: the id of its image.
+    /// Its cell holds its alt text, hidden under it, to search and copy.
+    pub pic: u32,
     /// A border, such as a table rule or a quote bar: drawn in a colour
     /// between the text and the background.
     pub line: bool,
@@ -370,6 +373,12 @@ pub trait Hooks {
     /// An image alone in its paragraph; `Err` holds a note, possibly empty,
     /// shown above the alt text.
     fn picture(&mut self, dest: &str, alt: &str, w: usize) -> Result<Frag, String>;
+    /// An image inside text, one line high: its image's id and how many
+    /// columns it takes. `Err` while it loads or when it cannot be drawn,
+    /// and it stays text.
+    fn inline_picture(&mut self, _dest: &str) -> Result<(u32, usize), String> {
+        Err(String::new())
+    }
 }
 
 pub struct Layouter<'a> {
@@ -661,6 +670,32 @@ impl Layouter<'_> {
                         s.link = safe_url(&l.url).map(Rc::from);
                     });
                     out.extend(self.inline(c, &s));
+                }
+                NodeValue::Image(l)
+                    if let Some(Ok((id, cols))) =
+                        self.hooks.as_mut().map(|h| h.inline_picture(&l.url)) =>
+                {
+                    // One cell as wide as the picture, holding its alt text.
+                    let alt: String = text_of(c)
+                        .chars()
+                        .map(|ch| {
+                            if unicode_width::UnicodeWidthChar::width(ch) == Some(1) {
+                                ch
+                            } else {
+                                ' '
+                            }
+                        })
+                        .chain(std::iter::repeat(' '))
+                        .take(cols)
+                        .collect();
+                    out.push(Cell {
+                        s: alt,
+                        w: cols,
+                        st: st.with(|s| {
+                            s.pic = id;
+                            s.hidden = true;
+                        }),
+                    });
                 }
                 NodeValue::Image(_) => {
                     let s = st.with(|s| s.dim = true);
@@ -1463,6 +1498,47 @@ mod tests {
         // A picture with text beside it is not a row.
         let f = lay("![a](a.png) and text\n", 40, false);
         assert!(f.images.is_empty());
+    }
+
+    #[test]
+    fn pictures_inside_text_are_a_line_high() {
+        struct Tiny;
+        impl Hooks for Tiny {
+            fn heading(&mut self, _: &str, _: u8, _: usize) -> Option<Frag> {
+                None
+            }
+            fn diagram(&mut self, _: &str, _: usize) -> Result<Frag, String> {
+                Err(String::new())
+            }
+            fn picture(&mut self, _: &str, _: &str, _: usize) -> Result<Frag, String> {
+                Err(String::new())
+            }
+            fn inline_picture(&mut self, dest: &str) -> Result<(u32, usize), String> {
+                match dest {
+                    "a.png" => Ok((9, 3)),
+                    _ => Err("loading".into()),
+                }
+            }
+        }
+        let f = Layouter {
+            src: "see ![tiny cat](a.png) here, not ![b](b.png)\n",
+            hooks: Some(&mut Tiny),
+            centre: false,
+        }
+        .layout(80);
+        let pic = f.lines[0]
+            .cells
+            .iter()
+            .find(|c| c.st.pic != 0)
+            .expect("a picture");
+        assert_eq!((pic.st.pic, pic.w, pic.s.as_str()), (9, 3, "tin"));
+        assert!(pic.st.hidden, "its alt text is under it, not drawn");
+        let text = f.lines[0].plain();
+        assert!(text.starts_with("see tin here"), "{text}");
+        assert!(text.ends_with("[image: b]"), "one still loading stays text");
+        // Without pictures, as before.
+        let f = layout("see ![tiny cat](a.png) here\n", 80);
+        assert_eq!(f.lines[0].plain(), "see [image: tiny cat] here");
     }
 
     #[test]
