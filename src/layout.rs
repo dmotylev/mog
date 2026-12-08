@@ -39,6 +39,9 @@ pub struct Style {
     pub added: bool,
     /// Gone since the file was last read: struck through.
     pub removed: bool,
+    /// In the colours of removed text, not struck through: the line over a
+    /// picture shown as it was.
+    pub was: bool,
     /// A comment's number by the text it is about: shown, but not part of
     /// the text, so never copied or searched.
     pub tag: bool,
@@ -378,7 +381,7 @@ pub struct Layouter<'a> {
 
 type Node<'a> = &'a AstNode<'a>;
 
-fn options() -> Options<'static> {
+pub fn options() -> Options<'static> {
     let mut o = Options::default();
     o.extension.strikethrough = true;
     o.extension.table = true;

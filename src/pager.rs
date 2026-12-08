@@ -442,6 +442,8 @@ pub struct Pager {
     show_changes: bool,
     /// Changed pictures and diagrams shown as they were.
     pics_before: bool,
+    /// The pictures the file shows, watched with it: when each changed.
+    pic_stamps: Vec<(PathBuf, Option<(u64, SystemTime)>)>,
     /// Say how many changes there are after the next layout.
     announce: bool,
     /// Coming back after Rex restarts, when Rex offers it, and the options
@@ -543,6 +545,7 @@ impl Pager {
             change_at: Vec::new(),
             show_changes: true,
             pics_before: false,
+            pic_stamps: Vec::new(),
             announce: true,
             at_change: None,
             resume: None,
@@ -574,6 +577,13 @@ impl Pager {
     }
 
     fn file_changed(&mut self) -> bool {
+        // A picture it shows, replaced: its stamps are taken again on relayout.
+        if self.pic_stamps.iter().any(|(p, last)| {
+            let now = stamp(p);
+            now.is_some() && now != *last
+        }) {
+            return true;
+        }
         let Some((path, last)) = &mut self.watch else {
             return false;
         };
@@ -883,22 +893,39 @@ impl Pager {
             .layout(w)
         };
         self.changes.clear();
-        if self.show_changes && self.old != self.src {
+        self.pic_stamps = self.files[self.cur]
+            .key
+            .as_deref()
+            .filter(|_| self.watch.is_some())
+            .map(|k| crate::changes::picture_files(k, &self.src))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| {
+                let s = stamp(&p);
+                (p, s)
+            })
+            .collect();
+        // The version last read, its changed pictures as they were.
+        let read = self.files[self.cur].key.as_deref().map_or_else(
+            || self.old.clone(),
+            |k| crate::changes::as_read(k, &self.old),
+        );
+        if self.show_changes && read != self.src {
             use crate::changes::{blocks, mark, source_lines};
             let (old, units, old_units) = if self.source {
                 (
-                    source_frag(&self.old, w),
+                    source_frag(&read, w),
                     source_lines(&self.src),
-                    source_lines(&self.old),
+                    source_lines(&read),
                 )
             } else {
                 let old = Layouter {
-                    src: &self.old,
+                    src: &read,
                     hooks: None,
                     centre,
                 }
                 .layout(w);
-                (old, blocks(&self.src), blocks(&self.old))
+                (old, blocks(&self.src), blocks(&read))
             };
             let lay = |s: &str| {
                 Layouter {
@@ -1986,7 +2013,7 @@ impl Pager {
             b.extend_from_slice(b";9");
         }
         // Code blocks are shaded, under whatever marks their text.
-        if to.code && !(to.added || to.removed) {
+        if to.code && !(to.added || to.removed || to.was) {
             let bg = self.gfx.bg;
             if self.gfx.bg_ok {
                 let mix = |x: u8| {
@@ -2029,7 +2056,7 @@ impl Pager {
         let bg = self.gfx.bg_ok.then_some(self.gfx.bg);
         for (on, paint) in [
             (to.added, &st.added),
-            (to.removed, &st.removed),
+            (to.removed || to.was, &st.removed),
             (to.band, &st.band),
             (to.hilite, &st.highlight),
             (to.editing, &st.editing),
@@ -3218,11 +3245,17 @@ impl Pager {
 impl Pager {
     /// Whether file `i` changed since it was last read.
     fn unread(&self, i: usize) -> bool {
-        if i == self.cur {
-            self.old != self.src
+        let (old, src) = if i == self.cur {
+            (&self.old, &self.src)
         } else {
-            self.files[i].old != self.files[i].src
-        }
+            (&self.files[i].old, &self.files[i].src)
+        };
+        // Or a picture it shows changed.
+        old != src
+            || self.files[i]
+                .key
+                .as_deref()
+                .is_some_and(|k| crate::changes::as_read(k, old) != *old)
     }
 
     /// Makes the version of file `i` on screen the one last read; the
