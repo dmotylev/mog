@@ -120,6 +120,45 @@ fn svg_fonts() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
     Arc::clone(FONTS.get_or_init(|| {
         let mut db = resvg::usvg::fontdb::Database::new();
         db.load_system_fonts();
+        // The generic names default to fonts Linux seldom has, as Arial:
+        // each is the first of these the system has.
+        let has = |db: &resvg::usvg::fontdb::Database, name: &str| {
+            db.faces()
+                .any(|f| f.families.iter().any(|(n, _)| n == name))
+        };
+        let pick = |db: &resvg::usvg::fontdb::Database, names: &[&str]| {
+            names.iter().find(|n| has(db, n)).map(|n| n.to_string())
+        };
+        let sans = [
+            "Helvetica",
+            "Arial",
+            "DejaVu Sans",
+            "Liberation Sans",
+            "Noto Sans",
+        ];
+        let serif = [
+            "Times",
+            "Times New Roman",
+            "DejaVu Serif",
+            "Liberation Serif",
+            "Noto Serif",
+        ];
+        let mono = [
+            "Menlo",
+            "Courier New",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+            "Noto Sans Mono",
+        ];
+        if let Some(f) = pick(&db, &sans) {
+            db.set_sans_serif_family(f);
+        }
+        if let Some(f) = pick(&db, &serif) {
+            db.set_serif_family(f);
+        }
+        if let Some(f) = pick(&db, &mono) {
+            db.set_monospace_family(f);
+        }
         Arc::new(db)
     }))
 }
