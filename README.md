@@ -10,6 +10,12 @@ and local images are drawn as pictures with the
 [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/);
 everything else stays ordinary text you can select, copy and search.
 
+Beside an AI coding agent in [Rex](https://www.superlogical.com/rex), mog is
+where you read what the agent writes. The agent opens its plans, reports and
+diagrams in a mog pane next to the chat; you highlight passages and comment
+on them, and one key pastes all your comments, with the text they are about
+and its line numbers, back into the agent's prompt.
+
 > *mog* (n.): a cat, especially one that does not have a pedigree.
 
 ![mog showing sample.md in Rex, half in a dark theme and half in a light one: picture headings, a Mermaid diagram, styled text, a table and an image](docs/screenshot-20261207-1718.png)
@@ -81,30 +87,6 @@ some-command | mog
 
 Counts work as in vim: `5j`, `3ctrl-d`.
 
-### Comments for the agent
-
-Select some text and press `a`. A band opens under it, across the pane:
-write your comment there. `Enter` saves it, `Shift+Enter` starts a new
-line and `Esc` cancels. Comment on as many passages, in as many files, as
-you like. The commented text stays tinted, and clicking a band edits it.
-Saving a comment empty deletes it.
-
-| Key | Action |
-| --- | --- |
-| `a` | Comment on the selected text |
-| `C` | Show or hide the comment bands |
-| `S` | Paste all comments into the agent's pane |
-
-`S` pastes each file's comments into the Rex pane that showed you the
-file, without pressing Enter there, so you can add to it before sending.
-Each comment comes with the text it is about and its line numbers in the
-file. mog then forgets them. Comments stay with their text when the file
-changes, and show in the Markdown source view (`s`) too. A comment whose
-text is gone is still sent, marked as such.
-
-`Shift+Enter` needs a terminal with the Kitty keyboard protocol, as Rex
-has; elsewhere use `Alt+Enter` or `ctrl-j`.
-
 | Option | Meaning |
 | --- | --- |
 | `-t`, `--theme NAME` | Mermaid theme: `term` (default, built from the terminal's colours), `auto` (`dark` or `default` by background), or a Mermaid theme such as `forest` or `neutral` |
@@ -160,7 +142,23 @@ only if Rex does not use the combination itself.
 | `list` | `down` `up` `next` `prev` `top` `bottom` `show` `close-file` `pop-out` `back` |
 | `edit` | `save` `newline` `cancel` `left` `right` `line-start` `line-end` `delete-back` `delete-forward` |
 
-### In a Rex pane, for people and agents
+## With an AI agent
+
+### Teach your agent
+
+mog ships an [agent skill](skills/mog/SKILL.md) that tells coding agents when
+and how to show documents with it. Install it for Claude Code, Codex, Cursor
+and other agents with the GitHub CLI:
+
+```sh
+gh skill install dmotylev/mog mog
+```
+
+Or point an agent at `mog --skill`, which prints the same skill. Opening a pane needs
+Rex; elsewhere mog's error tells the agent to give you a `mog` command to
+run instead.
+
+### Show documents beside the agent
 
 `--pane` opens mog in a new pane next to the current one and returns at once,
 printing the pane's block ID. Quitting mog closes the pane. If the Rex tab
@@ -183,19 +181,31 @@ mog --close notes.md                 # close one file, keep the others
 rex block close "$(mog --pane notes.md)"   # the printed ID closes the pane
 ```
 
-### Teach your agent
+### Comment back
 
-mog ships an [agent skill](skills/mog/SKILL.md) that tells coding agents when
-and how to show documents with it. Install it for Claude Code, Codex, Cursor
-and other agents with the GitHub CLI:
+When the agent shows you a document, you can answer it passage by passage.
 
-```sh
-gh skill install dmotylev/mog mog
-```
+Select some text and press `a`. A band opens under it, across the pane:
+write your comment there. `Enter` saves it, `Shift+Enter` starts a new
+line and `Esc` cancels. Comment on as many passages, in as many files, as
+you like. The commented text stays tinted, and clicking a band edits it.
+Saving a comment empty deletes it.
 
-Or point an agent at `mog --skill`, which prints the same skill. Opening a pane needs
-Rex; elsewhere mog's error tells the agent to give you a `mog` command to
-run instead.
+| Key | Action |
+| --- | --- |
+| `a` | Comment on the selected text |
+| `C` | Show or hide the comment bands |
+| `S` | Paste all comments into the agent's pane |
+
+`S` pastes each file's comments into the Rex pane that showed you the
+file, without pressing Enter there, so you can add to it before sending.
+Each comment comes with the text it is about and its line numbers in the
+file. mog then forgets them. Comments stay with their text when the file
+changes, and show in the Markdown source view (`s`) too. A comment whose
+text is gone is still sent, marked as such.
+
+`Shift+Enter` needs a terminal with the Kitty keyboard protocol, as Rex
+has; elsewhere use `Alt+Enter` or `ctrl-j`.
 
 ## What is drawn how
 

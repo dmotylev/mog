@@ -99,7 +99,7 @@ jobs:
           url="https://github.com/$REPO/releases/download/$tag/mog-$tag"
           cat > mog.rb <<RUBY
           class Mog < Formula
-            desc "Markdown pager with picture headings and diagrams, for Rex panes and AI agents"
+            desc "Markdown pager with picture headings and diagrams; review AI agents' docs in Rex"
             homepage "https://github.com/$REPO"
             version "$version"
             license "MIT"

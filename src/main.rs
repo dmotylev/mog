@@ -31,7 +31,7 @@ use crate::term::Tty;
 #[derive(Parser)]
 #[command(
     version,
-    about = "A mongrel Markdown pager: picture headings, Mermaid diagrams and images, via kitty graphics."
+    about = "A mongrel Markdown pager: picture headings, Mermaid diagrams and images, via Kitty graphics.\nBeside an AI agent in Rex, it shows you the agent's documents and sends your comments back."
 )]
 struct Cli {
     /// Markdown file to show; - or no file reads standard input
