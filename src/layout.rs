@@ -35,6 +35,10 @@ pub struct Style {
     pub hilite: bool,
     /// The cursor in a comment being edited.
     pub cursor: bool,
+    /// New since the file was last read: tinted green.
+    pub added: bool,
+    /// Gone since the file was last read: struck through.
+    pub removed: bool,
     /// A terminal palette colour, 0 to 255.
     pub fg: Option<u8>,
     pub link: Option<Rc<str>>,

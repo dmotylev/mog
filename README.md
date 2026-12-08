@@ -93,6 +93,8 @@ Counts work as in vim: `5j`, `3ctrl-d`.
 | `--font FILE` | TTF, OTF or TTC font for headings (default Go Bold) |
 | `--no-images` | Text only |
 | `--pane[=WHERE]` | Open in a Rex pane, `right` (default), `left`, `above` or `below`, or a new `tab`; see below |
+| `--width COLS`, `--height ROWS` | With `--pane`, the new pane's width beside, or height above or below, in cells |
+| `--size PCT` | With `--pane`, the new pane's share of the split in percent: its width beside, its height above or below (default 50) |
 | `--new` | With `--pane`, open a pane of its own, which other files do not go to |
 | `--close FILE` | Close FILE in the mog pane of this Rex tab, leaving its other files |
 | `-c`, `--config FILE` | Settings file (default `~/.config/mog/config.toml`) |
@@ -111,6 +113,9 @@ theme = "term"
 font = "~/Library/Fonts/Inter-Bold.ttf"   # relative paths start at this file
 images = true
 pane = "right"   # always open in a Rex pane; ignored outside Rex
+width = 90       # a new pane's width in columns, right or left of this one
+height = 20      # its height in rows, above or below
+size = 40        # or its share of the split in percent, where those are not set
 reuse = true     # show files in the mog pane already open in the Rex tab
 centre = true    # centre pictures, diagrams and tables; c toggles it
 
@@ -122,6 +127,11 @@ band = "#aa8700"        # comment bands
 send-comments = ["S", "Cmd+S"]   # Cmd+S is Cmd+Shift+s
 quit = "q"       # one key or a list; [] unbinds the action
 ```
+
+A pane opened with `width` or `height` is sized once Rex has laid it out,
+balancing included. Rex keeps the border between panes as a share of the
+split, so with the session open in two Rex windows of different sizes, the
+pane is exact in the one that showed it last and in proportion in the other.
 
 #### Keys
 
@@ -138,7 +148,7 @@ only if Rex does not use the combination itself.
 
 | Mode | Actions |
 | --- | --- |
-| `page` | `down` `up` `half-down` `half-up` `page-down` `page-up` `top` `bottom` `search` `next-match` `prev-match` `clear` `source` `centre` `reload` `redraw` `list-files` `prev-file` `next-file` `close-file` `pop-out` `comment` `toggle-comments` `send-comments` `help` `quit` |
+| `page` | `down` `up` `half-down` `half-up` `page-down` `page-up` `top` `bottom` `search` `next-match` `prev-match` `clear` `source` `centre` `reload` `redraw` `list-files` `prev-file` `next-file` `close-file` `pop-out` `comment` `toggle-comments` `send-comments` `next-change` `prev-change` `toggle-changes` `mark-read` `help` `quit` |
 | `list` | `down` `up` `next` `prev` `top` `bottom` `show` `close-file` `pop-out` `back` |
 | `edit` | `save` `newline` `cancel` `left` `right` `line-start` `line-end` `delete-back` `delete-forward` |
 
@@ -206,6 +216,30 @@ text is gone is still sent, marked as such.
 
 `Shift+Enter` needs a terminal with the Kitty keyboard protocol, as Rex
 has; elsewhere use `Alt+Enter` or `ctrl-j`.
+
+### See what changed
+
+mog remembers the version of each file you last read, so when the agent
+edits a document you are reading, or one you read yesterday, the page shows
+what changed since then, as diffs show it: new text on green, removed text
+on red and struck through, where it was. A changed paragraph or list item is compared word by
+word and wrapped again. A changed table, code block, heading or diagram
+shows its old version above the new one.
+
+| Key | Action |
+| --- | --- |
+| `)` `(` | Next and previous change |
+| `D` | Show or hide the changes |
+| `M` | Mark the file as read, so its changes clear |
+
+The first time mog shows a file, that version is the one you have read.
+Sending your comments with `S` marks the files you commented on as read, so
+the agent's answer shows as changes to what you commented on. mog cannot
+tell who changed a file, so your own edits show too, until you mark them
+read. The file list (`Tab`) marks files with unread changes.
+
+The versions are kept in `~/.cache/mog/read` (or under `$XDG_CACHE_HOME`),
+readable only by you, and dropped after 30 days unused.
 
 ## What is drawn how
 

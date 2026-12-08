@@ -16,6 +16,12 @@ pub struct Config {
     pub images: Option<bool>,
     /// Open in a new Rex pane: right, left, above, below, tab or off.
     pub pane: Option<crate::Pane>,
+    /// A new pane's share of the split, in percent.
+    pub size: Option<u8>,
+    /// A new pane's width in columns, beside, and height in rows, above or
+    /// below; they win over `size`.
+    pub width: Option<u16>,
+    pub height: Option<u16>,
     /// Show files in a mog pane already open in the Rex tab, instead of a
     /// new pane each; true unless set.
     pub reuse: Option<bool>,
@@ -74,6 +80,9 @@ pub fn sample() -> String {
 # font = "~/Library/Fonts/Inter-Bold.ttf"  # heading font, TTF, OTF or TTC; relative paths start here [default: Go Bold]
 # images = true          # false shows text only
 # pane = "right"         # always open in a Rex pane: right, left, above, below or tab; ignored outside Rex
+# width = 90             # a new pane's width in columns, when it opens right or left
+# height = 20            # a new pane's height in rows, when it opens above or below
+# size = 50              # or its share of the split, in percent, where width or height is not set
 # reuse = true           # show files in the mog pane already open in the Rex tab
 # centre = true          # centre pictures, diagrams and tables; c toggles it
 
@@ -131,6 +140,11 @@ pub fn load(explicit: Option<&Path>) -> Result<Config, String> {
     // Find mistakes now, before a pane opens.
     let check = || -> Result<(), String> {
         crate::keys::Keys::new(&c.keys)?;
+        if let Some(pct) = c.size
+            && !(10..=90).contains(&pct)
+        {
+            return Err(format!("size: {pct} is not a percent from 10 to 90"));
+        }
         for (name, v) in [
             ("highlight", &c.colours.highlight),
             ("band", &c.colours.band),
