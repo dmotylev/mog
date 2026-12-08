@@ -19,7 +19,7 @@ pub struct Config {
     /// Show files in a mog pane already open in the Rex tab, instead of a
     /// new pane each; true unless set.
     pub reuse: Option<bool>,
-    /// Centre pictures and diagrams in the pane; true unless set. `c`
+    /// Centre pictures, diagrams and tables in the pane; true unless set. `c`
     /// toggles it.
     pub centre: Option<bool>,
 }

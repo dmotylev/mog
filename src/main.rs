@@ -177,7 +177,8 @@ fn run(cli: Cli) -> Result<(), String> {
             dump(
                 &Layouter {
                     src: &src,
-                    hooks: None
+                    hooks: None,
+                    centre: cfg.centre.unwrap_or(true),
                 }
                 .layout(cols.max(1))
             )

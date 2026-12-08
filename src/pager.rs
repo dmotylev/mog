@@ -85,7 +85,7 @@ const HELP: &[(&str, &str)] = &[
     ("3 clicks", "copy a table row"),
     ("Esc", "clear the search highlight and selection"),
     ("s", "switch between the page and its Markdown source"),
-    ("c", "centre pictures, or align them left"),
+    ("c", "centre pictures and tables, or align them left"),
     ("r", "reload the file"),
     ("ctrl-l", "redraw the screen"),
     ("Tab", "list open files, starting at the one shown before"),
@@ -191,7 +191,7 @@ pub struct Gfx {
     pub dir: PathBuf,
     pub theme: String,
     pub images: bool,
-    /// Centre pictures and diagrams; `c` toggles it.
+    /// Centre pictures, diagrams and tables; `c` toggles it.
     pub centre: bool,
 
     cw: usize,
@@ -754,6 +754,7 @@ impl Pager {
     /// Rebuilds the document, keeping the same content at the top.
     fn relayout(&mut self, b: &mut Vec<u8>) {
         let (anchor, delta) = self.restore.take().unwrap_or_else(|| self.anchor());
+        let centre = self.gfx.centre;
         let hooks: Option<&mut dyn Hooks> = if self.gfx.on() {
             Some(&mut self.gfx)
         } else {
@@ -769,6 +770,7 @@ impl Pager {
             Layouter {
                 src: &self.src,
                 hooks,
+                centre,
             }
             .layout(w)
         };
@@ -2358,6 +2360,7 @@ mod tests {
         p.src =
             "Intro text.\n\n| Name | Qty |\n|---|---|\n| apple pie | 3 |\n| pear | 10 |\n".into();
         (p.rows, p.cols) = (20, 40);
+        p.gfx.centre = false;
         let mut b = Vec::new();
         p.relayout(&mut b);
         let t = p.doc.tables[0].clone();
