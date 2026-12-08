@@ -126,17 +126,17 @@ pub const PAGE: Table = &[
         Act::MarkRead,
         "mark the file as read, so its changes clear",
     ),
-    (&["a"], Act::Annotate, "comment on the selected text"),
-    (&["C"], Act::Notes, "show or hide comments"),
+    (&["a"], Act::Annotate, "annotate the selected text"),
+    (&["C"], Act::Notes, "show or hide annotations"),
     (
         &["S"],
         Act::Send,
-        "paste all comments into the agent's pane",
+        "paste all annotations into the agent's pane",
     ),
     (
         &["R"],
         Act::Reviewed,
-        "done reviewing this file: paste its comments, or say there are none",
+        "done reviewing this file: paste its annotations, or say there are none",
     ),
     (&["?"], Act::Help, "show this help"),
     (&["q", "Z Z", "Ctrl+c"], Act::Quit, "quit"),
@@ -159,9 +159,9 @@ pub const LIST: Table = &[
     (&["Esc", "q", "Ctrl+c"], Act::Leave, "back to the page"),
 ];
 
-/// Writing a comment; other keys type.
+/// Writing an annotation; other keys type.
 pub const EDIT: Table = &[
-    (&["Enter"], Act::Save, "save the comment"),
+    (&["Enter"], Act::Save, "save the annotation"),
     (
         &["Shift+Enter", "Alt+Enter", "Ctrl+j"],
         Act::Newline,
@@ -182,7 +182,7 @@ pub const MOUSE: &[(&str, &str)] = &[
     ("", "in a table: one cell's text, or whole cells as TSV"),
     ("2 clicks", "copy a table cell, or a header's column"),
     ("3 clicks", "copy a table row"),
-    ("click a comment", "edit it; saving it empty deletes it"),
+    ("click an annotation", "edit it; saving it empty deletes it"),
 ];
 
 /// Action names for the config file.
@@ -214,6 +214,10 @@ const NAMES: &[(&str, Act)] = &[
     ("prev-change", Act::PrevChange),
     ("toggle-changes", Act::Changes),
     ("mark-read", Act::MarkRead),
+    ("annotate", Act::Annotate),
+    ("toggle-annotations", Act::Notes),
+    ("send-annotations", Act::Send),
+    // Their names before 0.7, still read.
     ("comment", Act::Annotate),
     ("toggle-comments", Act::Notes),
     ("send-comments", Act::Send),
@@ -419,7 +423,7 @@ pub const SECTIONS: &[&str] = &[
     "Viewing",
     "Files",
     "Changes since you last read",
-    "Comments",
+    "Annotations",
     "General",
 ];
 
@@ -541,7 +545,7 @@ mod tests {
     fn config_mistakes_say_where() {
         let e = config("[page]\nsend = \"S\"\n").err().unwrap();
         assert!(
-            e.contains("keys.page: no action \"send\"") && e.contains("send-comments"),
+            e.contains("keys.page: no action \"send\"") && e.contains("send-annotations"),
             "{e}"
         );
         let e = config("[page]\nquit = \"Ctrl+\"\n").err().unwrap();

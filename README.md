@@ -12,8 +12,8 @@ everything else stays ordinary text you can select, copy and search.
 
 Beside an AI coding agent in [Rex](https://www.superlogical.com/rex), mog is
 where you read what the agent writes. The agent opens its plans, reports and
-diagrams in a mog pane next to the chat; you highlight passages and comment
-on them, and one key pastes all your comments, with the text they are about
+diagrams in a mog pane next to the chat; you highlight passages and annotate
+them, and one key pastes all your annotations, with the text they are about
 and its line numbers, back into the agent's prompt.
 
 > *mog* (n.): a cat, especially one that does not have a pedigree.
@@ -123,12 +123,12 @@ reuse = true     # show files in the mog pane already open in the Rex tab
 centre = true    # centre pictures, diagrams and tables; c toggles it
 
 [styles]         # was [colours], which still works
-highlight = "#ffd628"            # behind commented text: a tint
+highlight = "#ffd628"            # behind annotated text: a tint
 current = "bold brightwhite red" # the current search match
 selection = "italic reverse"
 
 [keys.page]      # also [keys.list] and [keys.edit]
-send-comments = ["S", "Cmd+S"]   # Cmd+S is Cmd+Shift+s
+send-annotations = ["S", "Cmd+S"]   # Cmd+S is Cmd+Shift+s
 quit = "q"       # one key or a list; [] unbinds the action
 ```
 
@@ -150,9 +150,9 @@ text.
 
 | Style | Marks | Default |
 | --- | --- | --- |
-| `highlight` | Commented text | `#ffd628` |
-| `band` | Comment bands | `#aa8700` |
-| `editing` | The text of the comment being written | `bold brightwhite red` |
+| `highlight` | Annotated text | `#ffd628` |
+| `band` | Annotation bands | `#aa8700` |
+| `editing` | The text of the annotation being written | `bold brightwhite red` |
 | `match` | Search matches | `black yellow` |
 | `current` | The current search match | `bold brightwhite red` |
 | `added` | Text new since you last read the file | `#3cc85a` |
@@ -174,9 +174,12 @@ only if Rex does not use the combination itself.
 
 | Mode | Actions |
 | --- | --- |
-| `page` | `down` `up` `half-down` `half-up` `page-down` `page-up` `top` `bottom` `search` `next-match` `prev-match` `clear` `source` `centre` `reload` `redraw` `list-files` `prev-file` `next-file` `close-file` `pop-out` `comment` `toggle-comments` `send-comments` `next-change` `prev-change` `toggle-changes` `mark-read` `help` `quit` |
+| `page` | `down` `up` `half-down` `half-up` `page-down` `page-up` `top` `bottom` `search` `next-match` `prev-match` `clear` `source` `centre` `reload` `redraw` `list-files` `prev-file` `next-file` `close-file` `pop-out` `annotate` `toggle-annotations` `send-annotations` `reviewed` `next-change` `prev-change` `toggle-changes` `mark-read` `help` `quit` |
 | `list` | `down` `up` `next` `prev` `top` `bottom` `show` `close-file` `pop-out` `back` |
 | `edit` | `save` `newline` `cancel` `left` `right` `line-start` `line-end` `delete-back` `delete-forward` |
+
+The names before 0.7, `comment`, `toggle-comments` and `send-comments`, still
+work.
 
 ## With an AI agent
 
@@ -219,31 +222,31 @@ mog --close notes.md                 # close one file, keep the others
 rex block close "$(mog --pane notes.md)"   # the printed ID closes the pane
 ```
 
-### Comment back
+### Annotate
 
 When the agent shows you a document, you can answer it passage by passage.
 
 Select some text and press `a`. A band opens under it, across the pane:
-write your comment there. `Enter` saves it, `Shift+Enter` starts a new
-line and `Esc` cancels. Comment on as many passages, in as many files, as
-you like. The commented text stays tinted, and clicking a band edits it.
-Each comment is numbered, down the page: the number is in front of the
+write your annotation there. `Enter` saves it, `Shift+Enter` starts a new
+line and `Esc` cancels. Annotate as many passages, in as many files, as
+you like. The annotated text stays tinted, and clicking a band edits it.
+Each annotation is numbered, down the page: the number is in front of the
 text and at the start of its band, so you can tell bands apart. The text
-of the comment you are writing stands out in the colours of the current
-search match. Saving a comment empty deletes it.
+of the annotation you are writing stands out in the colours of the current
+search match. Saving an annotation empty deletes it.
 
 | Key | Action |
 | --- | --- |
-| `a` | Comment on the selected text |
-| `C` | Show or hide the comment bands |
-| `S` | Paste all comments into the agent's pane |
-| `R` | Done reviewing this file: paste its comments, or say there are none |
+| `a` | Annotate the selected text |
+| `C` | Show or hide the annotation bands |
+| `S` | Paste all annotations into the agent's pane |
+| `R` | Done reviewing this file: paste its annotations, or say there are none |
 
-`S` pastes each file's comments into the Rex pane that showed you the
+`S` pastes each file's annotations into the Rex pane that showed you the
 file, without pressing Enter there, so you can add to it before sending.
-Each comment comes with the text it is about and its line numbers in the
-file. mog then forgets them. Comments stay with their text when the file
-changes, and show in the Markdown source view (`s`) too. A comment whose
+Each annotation comes with the text it is about and its line numbers in the
+file. mog then forgets them. Annotations stay with their text when the file
+changes, and show in the Markdown source view (`s`) too. An annotation whose
 text is gone is still sent, marked as such.
 
 `Shift+Enter` needs a terminal with the Kitty keyboard protocol, as Rex
@@ -251,13 +254,13 @@ has; elsewhere use `Alt+Enter` or `ctrl-j`.
 
 An agent that wants your feedback, not just to show you something, opens
 the file with `--review`. The file list marks it `review` until you
-answer: by pasting its comments, with `S` or `R`, or with `R` alone, which
-tells the agent you reviewed it with no comments. Review marks and unsent
-comments come back after Rex restarts.
+answer: by pasting its annotations, with `S` or `R`, or with `R` alone, which
+tells the agent you reviewed it with no annotations. Review marks and unsent
+annotations come back after Rex restarts.
 
 The bottom line says, quietly and only when there is something to say,
 from all files to this one: how many are open and how many of them wait
-for your review, the comments on this file and in all, whether this file
+for your review, the annotations on this file and in all, whether this file
 needs your review, and where you are in it: `━` is what is on screen, `─` what is above and below it.
 
 ```text
@@ -282,8 +285,8 @@ renamed over the old file.
 | `M` | Mark the file as read, so its changes clear |
 
 The first time mog shows a file, that version is the one you have read.
-Sending your comments with `S` marks the files you commented on as read, so
-the agent's answer shows as changes to what you commented on. mog cannot
+Sending your annotations with `S` marks the files you annotated as read, so
+the agent's answer shows as changes to what you annotated. mog cannot
 tell who changed a file, so your own edits show too, until you mark them
 read. The file list (`Tab`) marks files with unread changes.
 
@@ -294,7 +297,7 @@ readable only by you, and dropped after 30 days unused.
 
 When the Rex server restarts, it brings back your sessions, tabs and panes,
 and it can bring back mog in its panes too, with the same files, where you
-were in each, and your unsent comments. mog tells Rex how, with Rex's
+were in each, and your unsent annotations. mog tells Rex how, with Rex's
 [Program Resume Protocol](https://www.superlogical.com/rex/docs/features/session-restore).
 Rex only runs programs you trust, so add this rule to Rex's `init.lua`:
 
@@ -304,7 +307,7 @@ rex.set("resume.trust.mog", { command = { "mog", "--resume", rex.match.id } })
 
 `rex config check` lists it with the rules in force. Each mog pane comes
 back as it was: its files, where you were in each, the page or source view,
-and comments not yet sent, which still go to the agent's pane. Quitting mog
+and annotations not yet sent, which still go to the agent's pane. Quitting mog
 with `q` means it does not come back; Rex closing the pane does not count.
 Piped input is not brought back.
 

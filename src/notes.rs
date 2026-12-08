@@ -394,7 +394,7 @@ pub fn insert(f: &mut Frag, bands: Vec<(usize, Vec<Line>)>) -> (Vec<usize>, Vec<
 /// The text pasted into the agent's pane for one file's notes, each with
 /// the source lines it is about.
 pub fn prompt(file: &str, notes: &[(&Note, Option<(usize, usize)>)]) -> String {
-    let mut out = format!("Comments on {file}:\n");
+    let mut out = format!("Annotations on {file}:\n");
     for (n, lines) in notes {
         out.push('\n');
         for l in n.quote.lines() {
@@ -501,7 +501,7 @@ mod tests {
         let p = prompt("/p/plan.md", &[(&a, Some((3, 4))), (&b, None)]);
         assert_eq!(
             p,
-            "Comments on /p/plan.md:\n\n> Ship it\n> now\n(lines 3–4)\nwhy?\n\n\
+            "Annotations on /p/plan.md:\n\n> Ship it\n> now\n(lines 3–4)\nwhy?\n\n\
              > x | y\n(no longer in the file)\nwhy?\n"
         );
     }

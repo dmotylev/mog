@@ -34,7 +34,7 @@ use crate::term::Tty;
 #[derive(Parser)]
 #[command(
     version,
-    about = "A mongrel Markdown pager: picture headings, Mermaid diagrams and images, via Kitty graphics.\nBeside an AI agent in Rex, it shows you the agent's documents and sends your comments back."
+    about = "A mongrel Markdown pager: picture headings, Mermaid diagrams and images, via Kitty graphics.\nBeside an AI agent in Rex, it shows you the agent's documents and sends your annotations back."
 )]
 struct Cli {
     /// Markdown file to show; - or no file reads standard input
@@ -83,12 +83,12 @@ struct Cli {
     close: bool,
 
     /// List the files open in the mog panes of this Rex tab, one a line:
-    /// its path, then whether it is shown, its unsent comments, whether it
+    /// its path, then whether it is shown, its unsent annotations, whether it
     /// needs review and whether it changed since the user read it
     #[arg(long)]
     list: bool,
 
-    /// With --list, print the files as JSON: path, shown, comments, review
+    /// With --list, print the files as JSON: path, shown, annotations, review
     /// and changed for each
     #[arg(long, requires = "list")]
     json: bool,
@@ -532,10 +532,10 @@ fn listed(f: &ipc::Listed) -> String {
     if f.shown {
         what.push("shown".to_string());
     }
-    match f.comments {
+    match f.annotations {
         0 => {}
-        1 => what.push("1 unsent comment".into()),
-        n => what.push(format!("{n} unsent comments")),
+        1 => what.push("1 unsent annotation".into()),
+        n => what.push(format!("{n} unsent annotations")),
     }
     if f.review {
         what.push("needs review".into());
@@ -863,16 +863,19 @@ mod rex_tests {
         let f = |comments, review, shown| ipc::Listed {
             path: "/p/plan.md".into(),
             shown,
-            comments,
+            annotations: comments,
             review,
             changed: false,
         };
         assert_eq!(listed(&f(0, false, false)), "/p/plan.md");
         assert_eq!(
             listed(&f(2, true, true)),
-            "/p/plan.md\tshown, 2 unsent comments, needs review"
+            "/p/plan.md\tshown, 2 unsent annotations, needs review"
         );
-        assert_eq!(listed(&f(1, false, false)), "/p/plan.md\t1 unsent comment");
+        assert_eq!(
+            listed(&f(1, false, false)),
+            "/p/plan.md\t1 unsent annotation"
+        );
     }
 
     #[test]

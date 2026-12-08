@@ -40,11 +40,11 @@ pub struct Styles {
 /// The names in the config, what each is for, and its default as written
 /// there.
 pub const NAMES: [(&str, &str, &str); 8] = [
-    ("highlight", "behind commented text", "#ffd628"),
-    ("band", "comment bands", "#aa8700"),
+    ("highlight", "behind annotated text", "#ffd628"),
+    ("band", "annotation bands", "#aa8700"),
     (
         "editing",
-        "the text of the comment being written",
+        "the text of the annotation being written",
         "bold brightwhite red",
     ),
     ("match", "search matches", "black yellow"),
