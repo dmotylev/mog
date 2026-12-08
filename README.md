@@ -98,6 +98,7 @@ Counts work as in vim: `5j`, `3ctrl-d`.
 | `--new` | With `--pane`, open a pane of its own, which other files do not go to |
 | `--close FILE` | Close FILE in the mog pane of this Rex tab, leaving its other files |
 | `-c`, `--config FILE` | Settings file (default `~/.config/mog/config.toml`) |
+| `--resume ID` | Bring back a mog that Rex closed, as Rex does after a restart; see below |
 | `--print-config` | Print a settings file with every setting, colour and key at its default, commented out |
 | `--dump COLS` | Print the text layout and exit |
 
@@ -240,6 +241,30 @@ read. The file list (`Tab`) marks files with unread changes.
 
 The versions are kept in `~/.cache/mog/read` (or under `$XDG_CACHE_HOME`),
 readable only by you, and dropped after 30 days unused.
+
+### Come back after Rex restarts
+
+When the Rex server restarts, it brings back your sessions, tabs and panes,
+and it can bring back mog in its panes too, with the same files, where you
+were in each, and your unsent comments. mog tells Rex how, with Rex's
+[Program Resume Protocol](https://www.superlogical.com/rex/docs/features/session-restore).
+Rex only runs programs you trust, so add this rule to Rex's `init.lua`:
+
+```lua
+rex.set("resume.trust.mog", { command = { "mog", "--resume", rex.match.id } })
+```
+
+`rex config check` lists it with the rules in force. Each mog pane comes
+back as it was: its files, where you were in each, the page or source view,
+and comments not yet sent, which still go to the agent's pane. Quitting mog
+with `q` means it does not come back; Rex closing the pane does not count.
+Piped input is not brought back.
+
+Each mog keeps what it needs in a file of its own in
+`~/.local/state/mog/resume` (or under `$XDG_STATE_HOME`), readable only by
+you, and deletes it when you quit; files of panes closed otherwise go after
+30 days unused. A mog holds a lock on its file while it runs, so
+`mog --resume ID` refuses to start a second copy of one that is running.
 
 ## What is drawn how
 

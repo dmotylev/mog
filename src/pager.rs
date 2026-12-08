@@ -432,6 +432,12 @@ pub struct Pager {
     show_changes: bool,
     /// Say how many changes there are after the next layout.
     announce: bool,
+    /// Coming back after Rex restarts, when Rex offers it, and the options
+    /// to come back with.
+    pub resume: Option<crate::resume::Resume>,
+    pub args: Vec<String>,
+    /// Ended by a signal, as when Rex closes the pane, not by the user.
+    signalled: bool,
     /// The change last gone to, and the view it left: near the end of a
     /// page the view cannot reach the change, so this counts on from it.
     at_change: Option<(usize, usize)>,
@@ -524,6 +530,9 @@ impl Pager {
             show_changes: true,
             announce: true,
             at_change: None,
+            resume: None,
+            args: Vec::new(),
+            signalled: false,
             highlight: HIGHLIGHT,
             band: HIGHLIGHT_DARK,
             files: vec![first],
@@ -618,7 +627,18 @@ impl Pager {
             })
         };
 
+        if let Some(r) = &self.resume {
+            let _ = tty.write(r.report().as_bytes());
+        }
         let result = self.event_loop(&tty, &rx);
+        // Quit by the user: not to be brought back. Closed by Rex, the
+        // record is what brings it back.
+        if !self.signalled
+            && let Some(r) = &mut self.resume
+        {
+            let _ = tty.write(r.clear().as_bytes());
+            r.forget();
+        }
 
         // Stop reading before the terminal is restored.
         stop.store(true, Ordering::Relaxed);
@@ -646,7 +666,10 @@ impl Pager {
                 Ok(Msg::Input(Event::Reply(r))) => self.reply(&r),
                 Ok(Msg::Input(Event::Key(k))) => early.push(k),
                 Ok(Msg::Open(o, answer)) => opens.push((o, answer)),
-                Ok(Msg::Signal(s)) if s != SIGWINCH => return Ok(()),
+                Ok(Msg::Signal(s)) if s != SIGWINCH => {
+                    self.signalled = true;
+                    return Ok(());
+                }
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => return Err("terminal closed".into()),
@@ -690,7 +713,10 @@ impl Pager {
             match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
                 Ok(m) => self.handle(m, &mut st, &mut b),
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.signalled = true;
+                    return Ok(());
+                }
             }
             // Drain pending input first so held keys do not queue up frames.
             while let Ok(m) = rx.try_recv() {
@@ -699,6 +725,7 @@ impl Pager {
             if st.quit {
                 return Ok(());
             }
+            self.persist();
             let now = Instant::now();
             if st.settle.is_some_and(|t| t <= now) {
                 st.settle = None;
@@ -777,7 +804,10 @@ impl Pager {
                 st.redraw = true;
             }
             Msg::Signal(SIGWINCH) => st.settle = Some(Instant::now() + Duration::from_millis(70)),
-            Msg::Signal(_) => st.quit = true,
+            Msg::Signal(_) => {
+                self.signalled = true;
+                st.quit = true;
+            }
         }
     }
 
@@ -2670,6 +2700,103 @@ impl Pager {
                 if sent == 1 { "" } else { "s" }
             ),
         };
+    }
+}
+
+/// Coming back after Rex restarts.
+impl Pager {
+    /// What `mog --resume` needs to bring this mog back: its files that
+    /// can be read again, as they are now.
+    fn resume_state(&self) -> crate::resume::State {
+        use crate::resume::{File, Saved};
+        let mut st = crate::resume::State {
+            args: self.args.clone(),
+            ..Default::default()
+        };
+        for (i, e) in self.files.iter().enumerate() {
+            let Some(path) = &e.key else { continue };
+            if i == self.cur {
+                st.cur = st.files.len();
+            }
+            let f = if i == self.cur {
+                File {
+                    path: path.clone(),
+                    view: self.anchor(),
+                    source: self.source,
+                    notes: self.notes.iter().map(Saved::from).collect(),
+                    from: self.from.clone(),
+                }
+            } else {
+                File {
+                    path: path.clone(),
+                    view: e.view,
+                    source: e.source,
+                    notes: e.notes.iter().map(Saved::from).collect(),
+                    from: e.from.clone(),
+                }
+            };
+            st.files.push(f);
+        }
+        st.cur = st.cur.min(st.files.len().saturating_sub(1));
+        st
+    }
+
+    /// Saves the state for resuming, if it changed.
+    fn persist(&mut self) {
+        if self.resume.is_none() || self.doc.lines.is_empty() {
+            return;
+        }
+        let st = self.resume_state();
+        if let Some(r) = &mut self.resume {
+            r.save(&st);
+        }
+    }
+
+    /// Opens the files of a resumed mog around the one already shown,
+    /// which is `st.files[st.cur]`, each as it was left.
+    pub fn resume_from(&mut self, st: &crate::resume::State) {
+        let Some(cur) = st.files.get(st.cur) else {
+            return;
+        };
+        self.restore = Some(cur.view);
+        self.source = cur.source;
+        self.notes = cur.notes.iter().map(Note::from).collect();
+        self.from = cur.from.clone();
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for (k, f) in st.files.iter().enumerate() {
+            if k == st.cur {
+                continue;
+            }
+            let Ok((load, dir)) = loader(&f.path, false) else {
+                continue;
+            };
+            let Ok(src) = load() else { continue };
+            let name = f
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let key = std::fs::canonicalize(&f.path).unwrap_or(f.path.clone());
+            let mut e = Entry::new(name, Some(key), dir);
+            e.old = crate::changes::baseline(e.key.as_deref(), &src);
+            e.load = load;
+            e.src = src;
+            e.watch = Some((f.path.clone(), stamp(&f.path)));
+            e.view = f.view;
+            e.source = f.source;
+            e.notes = f.notes.iter().map(Note::from).collect();
+            e.from = f.from.clone();
+            if k < st.cur {
+                before.push(e);
+            } else {
+                after.push(e);
+            }
+        }
+        self.cur = before.len();
+        let first = std::mem::take(&mut self.files);
+        self.files = before.into_iter().chain(first).chain(after).collect();
+        self.prev = self.cur;
     }
 }
 

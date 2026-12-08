@@ -13,6 +13,7 @@ mod mermaid;
 mod notes;
 mod pager;
 mod raster;
+mod resume;
 mod term;
 
 use std::ffi::OsString;
@@ -105,6 +106,11 @@ struct Cli {
     #[arg(long, hide = true)]
     listen: bool,
 
+    /// Bring back mog ID as Rex closed it, with its files, views and
+    /// comments; Rex runs this after a restart when a trust rule allows it
+    #[arg(long, value_name = "ID")]
+    resume: Option<String>,
+
     /// Size this pane once Rex has laid it out: WHERE,CELLS|PCT%,ANCHOR
     #[arg(long, hide = true)]
     fit: Option<String>,
@@ -123,7 +129,9 @@ pub enum Pane {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    // Before any thread starts, and so no program mog runs gets it.
+    let token = resume::take_token();
+    match run(Cli::parse(), token) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("mog: {e}");
@@ -135,7 +143,28 @@ fn main() -> ExitCode {
 /// The agent skill, also published from skills/mog for `gh skill install`.
 const SKILL: &str = include_str!("../skills/mog/SKILL.md");
 
-fn run(mut cli: Cli) -> Result<(), String> {
+fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
+    // Resuming: the options and files the mog had when Rex closed it.
+    let mut resumed = None;
+    let mut claimed = None;
+    if let Some(id) = cli.resume.clone() {
+        // One mog per ID: a second one would fight the first over its state.
+        claimed = resume::claim(&id)?;
+        let mut st = resume::load(&id)?;
+        let cur = st.files.get(st.cur).map(|f| f.path.clone());
+        st.files.retain(|f| f.path.exists());
+        st.cur = cur
+            .and_then(|c| st.files.iter().position(|f| f.path == c))
+            .unwrap_or(0);
+        let Some(file) = st.files.get(st.cur).map(|f| f.path.clone()) else {
+            return Err(format!("--resume {id}: its files are gone"));
+        };
+        cli = Cli::try_parse_from(std::iter::once("mog".to_string()).chain(st.args.clone()))
+            .map_err(|e| format!("--resume {id}: {e}"))?;
+        cli.resume = Some(id);
+        cli.file = Some(file);
+        resumed = Some(st);
+    }
     if cli.skill {
         print!("{SKILL}");
         return Ok(());
@@ -249,6 +278,21 @@ fn run(mut cli: Cli) -> Result<(), String> {
     gfx.centre = cfg.centre.unwrap_or(true);
     let mut pager = Pager::new(name, key, load, src, gfx);
     pager.from = std::env::var("MOG_FROM").ok();
+    // Rex can bring back a mog in a pane after it restarts, if it shows a
+    // file it can read again.
+    if let Some(token) = token.filter(|_| !stdin && !cli.delete_file) {
+        pager.resume = Some(resume::Resume::new(
+            token,
+            cli.resume.clone(),
+            claimed.take(),
+        ));
+        pager.args = resume_args(&cli);
+    }
+    if let Some(st) = &resumed {
+        pager.resume_from(st);
+    }
+    // Resumed without Rex's token: still hold the ID while running.
+    let _claimed = claimed;
     if let (Some(spec), Ok(me)) = (cli.fit.clone(), std::env::var("REX_BLOCK")) {
         std::thread::spawn(move || fit_pane(&spec, &me));
     }
@@ -341,6 +385,28 @@ fn open_pane(
     let block = result?;
     println!("{block}");
     Ok(())
+}
+
+/// The options a resumed mog starts with: those it was given, without
+/// its file or anything about opening a pane.
+fn resume_args(cli: &Cli) -> Vec<String> {
+    let mut args = vec!["--pane=off".to_string()];
+    if let Some(t) = &cli.theme {
+        args.push(format!("--theme={t}"));
+    }
+    if let Some(f) = &cli.font {
+        args.push(format!("--font={}", f.display()));
+    }
+    if cli.no_images {
+        args.push("--no-images".into());
+    }
+    if let Some(c) = &cli.config {
+        args.push(format!("--config={}", c.display()));
+    }
+    if cli.listen {
+        args.push("--listen".into());
+    }
+    args
 }
 
 /// The settings a mog in a pane was given, to pass on to a mog it opens.

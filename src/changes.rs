@@ -72,11 +72,7 @@ pub fn save(path: &Path, src: &str) {
     if private_dir(dir).is_err() {
         return;
     }
-    let tmp = file.with_extension("tmp");
-    let ok = write_private(&tmp, &format!("{HEADER}{key}\n{src}")).is_ok();
-    if ok && std::fs::rename(&tmp, &file).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    write_private_file(&file, &format!("{HEADER}{key}\n{src}"));
     prune(dir);
 }
 
@@ -92,8 +88,16 @@ pub fn baseline(path: Option<&Path>, src: &str) -> String {
     })
 }
 
+/// Writes `data` to `file`, readable only by you, replacing it whole.
+pub fn write_private_file(file: &Path, data: &str) {
+    let tmp = file.with_extension("tmp");
+    if write_private(&tmp, data).is_err() || std::fs::rename(&tmp, file).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 #[cfg(unix)]
-fn private_dir(dir: &Path) -> std::io::Result<()> {
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -103,7 +107,7 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn private_dir(dir: &Path) -> std::io::Result<()> {
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
