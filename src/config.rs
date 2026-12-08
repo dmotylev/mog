@@ -14,6 +14,8 @@ pub struct Config {
     pub font: Option<PathBuf>,
     /// Draw pictures; false gives text only.
     pub images: Option<bool>,
+    /// Fetch pictures from https addresses; true unless set.
+    pub remote_images: Option<bool>,
     /// Open in a new Rex pane: right, left, above, below, tab or off.
     pub pane: Option<crate::Pane>,
     /// A new pane's share of the split, in percent.
@@ -86,6 +88,7 @@ pub fn sample() -> String {
 # theme = "term"         # Mermaid theme: term (the terminal's colours), auto, or a Mermaid theme such as forest
 # font = "~/Library/Fonts/Inter-Bold.ttf"  # heading font, TTF, OTF or TTC; relative paths start here [default: Go Bold]
 # images = true          # false shows text only
+# remote-images = true   # fetch pictures from https addresses, in the background; false never does
 # pane = "right"         # always open in a Rex pane: right, left, above, below or tab; ignored outside Rex
 # width = 90             # a new pane's width in columns, when it opens right or left
 # height = 20            # a new pane's height in rows, when it opens above or below
@@ -247,7 +250,15 @@ mod tests {
             .map(|l| format!("{l}\n"))
             .collect();
         let c = parse(&open).unwrap();
+        // Every setting is in it: one left out stays None. The font is
+        // left commented, as its example file may not exist.
+        let all = format!("{c:?}").replace("font: None", "");
+        assert!(
+            !all.contains("None"),
+            "a setting missing from the sample: {all}"
+        );
         assert_eq!(c.centre, Some(true));
+        assert_eq!(c.remote_images, Some(true));
         assert_eq!(c.styles.len(), crate::styles::NAMES.len());
         assert_eq!(c.paints(), Ok(crate::styles::Styles::default()));
         let keys = crate::keys::Keys::new(&c.keys).unwrap();

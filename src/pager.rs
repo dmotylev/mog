@@ -206,6 +206,8 @@ pub struct Gfx {
     pub dir: PathBuf,
     pub theme: String,
     pub images: bool,
+    /// Fetch pictures from https addresses.
+    pub remote: bool,
     /// Centre pictures, diagrams and tables; `c` toggles it.
     pub centre: bool,
 
@@ -230,6 +232,7 @@ impl Gfx {
             dir,
             theme,
             images,
+            remote: true,
             centre: true,
             cw: 0,
             ch: 0,
@@ -306,6 +309,29 @@ impl Gfx {
     }
 }
 
+impl Gfx {
+    /// A picture on the internet: fetched and decoded in the background,
+    /// if fetching is on and it is https.
+    fn remote_picture(&mut self, dest: &str, alt: &str, w: usize) -> Result<Frag, String> {
+        if !self.remote || !crate::remote::is_remote(dest) {
+            return Err(String::new());
+        }
+        let url = dest.trim().to_string();
+        let host = url[8..]
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let key = format!("url {url}");
+        let job = move || crate::remote::fetch(&url).and_then(|p| decode_image(&p));
+        match self.jobs.get(&key, job) {
+            None => Err(format!("loading image from {host}…")),
+            Some(Err(e)) => Err(format!("image from {host}: {e}")),
+            Some(Ok(px)) => Ok(self.picture_frag(&key, px, 1.0, w, alt)),
+        }
+    }
+}
+
 impl Hooks for Gfx {
     fn heading(&mut self, text: &str, level: u8, w: usize) -> Option<Frag> {
         let (cw, ch, bg) = (self.cw, self.ch, self.bg);
@@ -358,7 +384,7 @@ impl Hooks for Gfx {
 
     fn picture(&mut self, dest: &str, alt: &str, w: usize) -> Result<Frag, String> {
         let Some(path) = local_image(dest, &self.dir) else {
-            return Err(String::new()); // remote images are not fetched
+            return self.remote_picture(dest, alt, w);
         };
         let name = path
             .file_name()

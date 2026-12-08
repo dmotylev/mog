@@ -13,6 +13,7 @@ mod mermaid;
 mod notes;
 mod pager;
 mod raster;
+mod remote;
 mod resume;
 mod styles;
 mod term;
@@ -297,6 +298,7 @@ fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
     })?;
     let mut gfx = Gfx::new(heads, jobs, dir, theme, images);
     gfx.centre = cfg.centre.unwrap_or(true);
+    gfx.remote = cfg.remote_images.unwrap_or(true);
     let mut pager = Pager::new(name, key, load, src, gfx);
     pager.from = std::env::var("MOG_FROM").ok();
     if cli.review {
