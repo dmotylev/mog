@@ -89,6 +89,11 @@ struct Cli {
     #[arg(long)]
     list: bool,
 
+    /// Restart every running mog in place, with the files, views and
+    /// annotations it has, as the mog now installed: after an upgrade
+    #[arg(long)]
+    restart: bool,
+
     /// With --list, print the files as JSON: path, shown, annotations, review
     /// and changed for each
     #[arg(long, requires = "list")]
@@ -162,6 +167,10 @@ fn main() -> ExitCode {
 const SKILL: &str = include_str!("../skills/mog/SKILL.md");
 
 fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
+    // What to run to restart: worked out now, while this program's file is
+    // still the one running.
+    let program = resume::program();
+    let rex_token = token.clone();
     // Resuming: the options and files the mog had when Rex closed it.
     let mut resumed = None;
     let mut claimed = None;
@@ -179,6 +188,10 @@ fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
         };
         cli = Cli::try_parse_from(std::iter::once("mog".to_string()).chain(st.args.clone()))
             .map_err(|e| format!("--resume {id}: {e}"))?;
+        // Restarted outside Rex's protocol: no record to keep it for.
+        if token.is_none() {
+            resume::discard(&id);
+        }
         cli.resume = Some(id);
         cli.file = Some(file);
         resumed = Some(st);
@@ -193,6 +206,9 @@ fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
     }
     if cli.list {
         return list_files(cli.json);
+    }
+    if cli.restart {
+        return restart_all();
     }
     if cli.close {
         return close_file(&cli);
@@ -312,7 +328,6 @@ fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
             cli.resume.clone(),
             claimed.take(),
         ));
-        pager.args = resume_args(&cli);
     }
     if let Some(st) = &resumed {
         pager.resume_from(st);
@@ -335,7 +350,36 @@ fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
     if _listening.is_some() {
         pager.take_files(pass_on(&cli));
     }
-    pager.run(tty, tx, rx)
+    let _control = ipc::control(tx.clone()).ok();
+    // For resuming, by Rex or after a restart.
+    pager.args = resume_args(&cli);
+    pager.run(tty, tx, rx)?;
+    let Some(id) = pager.restarting.take() else {
+        return Ok(());
+    };
+    // Gone before the new mog makes them again.
+    drop((_listening, _control, _claimed, pager));
+    let mut cmd = std::process::Command::new(&program);
+    cmd.args(["--resume", &id]);
+    if let Some(t) = rex_token {
+        cmd.env("OSC7577_TOKEN", t);
+    }
+    use std::os::unix::process::CommandExt;
+    Err(format!("restarting as {program}: {}", cmd.exec()))
+}
+
+/// `mog --restart`: asks every running mog to start again.
+fn restart_all() -> Result<(), String> {
+    let answers = ipc::restart_all();
+    if answers.is_empty() {
+        return Err("no mog is running".into());
+    }
+    let ok = answers.iter().filter(|(_, a)| a == "ok").count();
+    println!("{ok} of {} mogs restarting", answers.len());
+    for (pid, a) in answers.iter().filter(|(_, a)| a != "ok") {
+        println!("mog {pid}: {a}");
+    }
+    Ok(())
 }
 
 /// Runs this mog again in a new Rex pane, with the same settings spelled out,

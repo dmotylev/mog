@@ -54,6 +54,10 @@ Or build it with Rust 1.95 or later:
 cargo install --git https://github.com/dmotylev/mog
 ```
 
+After an upgrade, `mog --restart` starts every running mog again as the new
+version, in place, with its files, views and unsent annotations. Mogs from
+before 0.8 do not know it: quit and open those again.
+
 ## Use
 
 ```sh
@@ -100,6 +104,7 @@ Counts work as in vim: `5j`, `3ctrl-d`.
 | `--review` | Show FILE and ask for your review: it is marked until you answer; see below |
 | `--list` | List the files open in the mog panes of this Rex tab, with what there is to know about each; with `--json`, as JSON |
 | `-c`, `--config FILE` | Settings file (default `~/.config/mog/config.toml`) |
+| `--restart` | Restart every running mog in place as the mog now installed, keeping its files, views and annotations: after an upgrade |
 | `--resume ID` | Bring back a mog that Rex closed, as Rex does after a restart; see below |
 | `--print-config` | Print a settings file with every setting, style and key at its default, commented out |
 | `--dump COLS` | Print the text layout and exit |

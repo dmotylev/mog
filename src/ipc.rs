@@ -64,6 +64,10 @@ pub fn socket(block: &str) -> PathBuf {
 
 fn dir() -> PathBuf {
     let uid = rustix::process::getuid().as_raw();
+    // Tests keep clear of the mogs running.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("mog-test-{uid}-{}", std::process::id()));
+    }
     std::env::temp_dir().join(format!("mog-{uid}"))
 }
 
@@ -78,19 +82,7 @@ impl Drop for Listening {
 
 /// Accepts files for the mog in `block` and passes them on as messages.
 pub fn listen(block: &str, tx: Sender<Msg>) -> std::io::Result<Listening> {
-    let d = dir();
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&d)?;
-    // A shared temp directory: refuse one that others can write to.
-    let meta = std::fs::metadata(&d)?;
-    if meta.permissions().mode() & 0o077 != 0 {
-        return Err(std::io::Error::other(format!(
-            "{} is open to other users",
-            d.display()
-        )));
-    }
+    own_dir()?;
     let path = socket(block);
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
@@ -122,6 +114,92 @@ pub fn listen(block: &str, tx: Sender<Msg>) -> std::io::Result<Listening> {
         }
     });
     Ok(Listening(path))
+}
+
+/// The private directory of the sockets, made if need be.
+fn own_dir() -> std::io::Result<PathBuf> {
+    let d = dir();
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&d)?;
+    // A shared temp directory: refuse one that others can write to.
+    let meta = std::fs::metadata(&d)?;
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(std::io::Error::other(format!(
+            "{} is open to other users",
+            d.display()
+        )));
+    }
+    Ok(d)
+}
+
+/// The control socket of the mog with process ID `pid`. Every mog has one,
+/// in a pane or not, for `mog --restart`.
+fn control_socket(pid: u32) -> PathBuf {
+    dir().join(format!("ctl-{pid}.sock"))
+}
+
+/// Takes `restart` requests for this mog and passes them on.
+pub fn control(tx: Sender<Msg>) -> std::io::Result<Listening> {
+    control_at(control_socket(std::process::id()), tx)
+}
+
+fn control_at(path: PathBuf, tx: Sender<Msg>) -> std::io::Result<Listening> {
+    own_dir()?;
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path)?;
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(conn) = conn else { continue };
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut line = String::new();
+            if BufReader::new(&conn).read_line(&mut line).is_err() || line.trim() != "restart" {
+                continue;
+            }
+            let (done, answer) = std::sync::mpsc::channel();
+            if tx.send(Msg::Restart(done)).is_err() {
+                return;
+            }
+            let reply = answer
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| "no answer".into());
+            let _ = (&conn).write_all(format!("{reply}\n").as_bytes());
+        }
+    });
+    Ok(Listening(path))
+}
+
+/// Asks every other running mog to restart: for each, `ok` or why not.
+/// Sockets left by mogs that are gone are removed.
+pub fn restart_all() -> Vec<(u32, String)> {
+    let me = std::process::id();
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name
+            .strip_prefix("ctl-")
+            .and_then(|n| n.strip_suffix(".sock"))
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        let Ok(mut conn) = UnixStream::connect(e.path()) else {
+            let _ = std::fs::remove_file(e.path());
+            continue;
+        };
+        let _ = conn.set_read_timeout(Some(Duration::from_secs(3)));
+        if conn.write_all(b"restart\n").is_err() {
+            continue;
+        }
+        let mut reply = String::new();
+        let _ = BufReader::new(&conn).read_line(&mut reply);
+        out.push((pid, reply.trim().to_string()));
+    }
+    out
 }
 
 /// Hands `req` to the mog in `block`; true if it took it.
@@ -160,6 +238,22 @@ fn ask(path: &Path, req: &Open) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_asks_every_mog_and_clears_the_gone() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        // As if another mog, and one that is gone.
+        let _l = control_at(control_socket(999_999_999), tx).unwrap();
+        let gone = control_socket(999_999_998);
+        std::fs::write(&gone, "").unwrap();
+        let pager = std::thread::spawn(move || match rx.recv().unwrap() {
+            Msg::Restart(answer) => answer.send("ok".into()).unwrap(),
+            _ => panic!("expected a restart"),
+        });
+        assert_eq!(restart_all(), [(999_999_999, "ok".to_string())]);
+        pager.join().unwrap();
+        assert!(!gone.exists());
+    }
 
     #[test]
     fn hands_over_a_file() {

@@ -1,6 +1,6 @@
 [package]
 name = "mog"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A mongrel Markdown pager: picture headings, Mermaid diagrams and images in the terminal, via Kitty graphics. In a Rex pane beside your AI coding agent, it shows you the agent's documents and pastes your comments on them back into its prompt."
