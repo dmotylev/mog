@@ -10,6 +10,23 @@ use serde::Deserialize;
 pub enum Act {
     Down,
     Up,
+    ScrollDown,
+    ScrollUp,
+    WordFwd,
+    WordBack,
+    WordEnd,
+    BigWordFwd,
+    BigWordBack,
+    BigWordEnd,
+    FirstChar,
+    ParaFwd,
+    ParaBack,
+    FindFwd,
+    FindBack,
+    TillFwd,
+    TillBack,
+    FindAgain,
+    FindAgainBack,
     HalfDown,
     HalfUp,
     PageDown,
@@ -20,6 +37,10 @@ pub enum Act {
     Next,
     Prev,
     Escape,
+    Visual,
+    VisualLine,
+    Yank,
+    SelectMatch,
     Source,
     Centre,
     Reload,
@@ -46,15 +67,35 @@ pub enum Act {
     Pick,
     Leave,
     // Writing a comment.
+    // On an annotation's band, in normal mode.
+    DeleteChar,
+    Replace,
+    DeleteCharBack,
+    DeleteToEnd,
+    ChangeToEnd,
+    Put,
+    PutBefore,
+    Undo,
+    Redo,
+    InsertHere,
+    AppendHere,
+    InsertStart,
+    AppendEnd,
+    OpenBelow,
+    OpenAbove,
+    Delete,
+    Change,
     Save,
     Newline,
-    Cancel,
     Left,
     Right,
     LineStart,
     LineEnd,
     DeleteBack,
     DeleteFwd,
+    DeleteWordBack,
+    DeleteLineStart,
+    DeleteLineEnd,
 }
 
 /// Keys, in the binding syntax of the keybinds crate, what they do, and
@@ -62,24 +103,41 @@ pub enum Act {
 pub type Table = &'static [(&'static [&'static str], Act, &'static str)];
 
 pub const PAGE: Table = &[
+    (&["j", "Down", "Enter", "Ctrl+n"], Act::Down, "down a line"),
+    (&["k", "Up", "Ctrl+p"], Act::Up, "up a line"),
+    (&["h", "Left"], Act::Left, "left a character"),
+    (&["l", "Right"], Act::Right, "right a character"),
+    (&["w"], Act::WordFwd, "next word"),
+    (&["b"], Act::WordBack, "back a word"),
+    (&["e"], Act::WordEnd, "end of the word"),
     (
-        &["j", "Down", "Enter", "Ctrl+e", "Ctrl+n"],
-        Act::Down,
-        "scroll down a line",
+        &["W"],
+        Act::BigWordFwd,
+        "next WORD: anything between blanks",
     ),
+    (&["B"], Act::BigWordBack, "back a WORD"),
+    (&["E"], Act::BigWordEnd, "end of the WORD"),
+    (&["0"], Act::LineStart, "start of the line"),
+    (&["^"], Act::FirstChar, "first character of the line"),
+    (&["$"], Act::LineEnd, "end of the line"),
+    (&["}"], Act::ParaFwd, "next blank line"),
+    (&["{"], Act::ParaBack, "previous blank line"),
+    (&["f"], Act::FindFwd, "on to the next CHAR typed after it"),
+    (&["F"], Act::FindBack, "back to CHAR"),
+    (&["t"], Act::TillFwd, "up to the next CHAR"),
+    (&["T"], Act::TillBack, "back up to CHAR"),
+    (&[";"], Act::FindAgain, "repeat f, F, t or T"),
+    (&[","], Act::FindAgainBack, "repeat it the other way"),
+    (&["Ctrl+e"], Act::ScrollDown, "scroll the view down a line"),
+    (&["Ctrl+y"], Act::ScrollUp, "scroll the view up a line"),
+    (&["Ctrl+d"], Act::HalfDown, "down half a page"),
+    (&["Ctrl+u"], Act::HalfUp, "up half a page"),
     (
-        &["k", "Up", "Ctrl+y", "Ctrl+p"],
-        Act::Up,
-        "scroll up a line",
-    ),
-    (&["d", "Ctrl+d"], Act::HalfDown, "scroll down half a page"),
-    (&["u", "Ctrl+u"], Act::HalfUp, "scroll up half a page"),
-    (
-        &["Space", "f", "Ctrl+f", "PageDown"],
+        &["Space", "Ctrl+f", "PageDown"],
         Act::PageDown,
-        "scroll down a page",
+        "down a page",
     ),
-    (&["b", "Ctrl+b", "PageUp"], Act::PageUp, "scroll up a page"),
+    (&["Ctrl+b", "PageUp"], Act::PageUp, "up a page"),
     (&["g g", "Home"], Act::Top, "go to the start"),
     (&["G", "End"], Act::Bottom, "go to the end"),
     (&["/"], Act::Find, "search"),
@@ -90,13 +148,25 @@ pub const PAGE: Table = &[
         Act::Escape,
         "clear the search highlight and selection",
     ),
+    (&["v"], Act::Visual, "select from the cursor, as it moves"),
+    (
+        &["V"],
+        Act::VisualLine,
+        "select whole lines from the cursor's",
+    ),
+    (
+        &["y"],
+        Act::Yank,
+        "copy the selection, or with a motion: yw, y$, yy",
+    ),
+    (&["g n"], Act::SelectMatch, "select the next search match"),
     (
         &["s"],
         Act::Source,
         "switch between the page and its Markdown source",
     ),
     (
-        &["c"],
+        &["Alt+c"],
         Act::Centre,
         "centre pictures and tables, or align them left",
     ),
@@ -110,41 +180,45 @@ pub const PAGE: Table = &[
     (&["["], Act::PrevFile, "previous file"),
     (&["]"], Act::NextFile, "next file"),
     (
-        &["x"],
+        &["Ctrl+w"],
         Act::Close,
         "close the file; closing the last one quits",
     ),
-    (&["o"], Act::Pop, "move the file to a pane of its own"),
+    (&["Ctrl+o"], Act::Pop, "move the file to a pane of its own"),
     (
         &[")"],
         Act::NextChange,
         "next change since you last read the file",
     ),
     (&["("], Act::PrevChange, "previous change"),
-    (&["D"], Act::Changes, "show or hide the changes"),
+    (&["Alt+d"], Act::Changes, "show or hide the changes"),
     (
-        &["F"],
+        &["Alt+p"],
         Act::Flip,
         "flip changed pictures and diagrams: as they are, or as they were",
     ),
     (
-        &["M"],
+        &["Alt+s"],
         Act::MarkRead,
         "mark the file as read, so its changes clear",
     ),
-    (&["a"], Act::Annotate, "annotate the selected text"),
-    (&["C"], Act::Notes, "show or hide annotations"),
     (
-        &["S"],
-        Act::Send,
-        "paste all annotations into the agent's pane",
+        &["a"],
+        Act::Annotate,
+        "annotate the selection or the word under the cursor; on an annotation, edit it",
     ),
+    (&["Ctrl+a"], Act::Notes, "show or hide annotations"),
     (
-        &["R"],
+        &["Ctrl+s"],
         Act::Reviewed,
         "done reviewing this file: paste its annotations, or say there are none",
     ),
-    (&["?"], Act::Help, "show this help"),
+    (
+        &["Ctrl+S"],
+        Act::Send,
+        "paste all annotations, of every file, into the agent's pane",
+    ),
+    (&["?", "F1", "Alt+/"], Act::Help, "show this help"),
     (&["q", "Z Z", "Ctrl+c"], Act::Quit, "quit"),
 ];
 
@@ -163,23 +237,81 @@ pub const LIST: Table = &[
     (&["x"], Act::Close, "close the file"),
     (&["o"], Act::Pop, "move the file to a pane of its own"),
     (&["Esc", "q", "Ctrl+c"], Act::Leave, "back to the page"),
+    (&["?", "F1", "Alt+/"], Act::Help, "show the keys"),
 ];
 
 /// Writing an annotation; other keys type.
-pub const EDIT: Table = &[
-    (&["Enter"], Act::Save, "save the annotation"),
+/// On an annotation's band, in normal mode: vim's editing commands. Other
+/// keys are the page's.
+pub const BAND: Table = &[
+    (&["x"], Act::DeleteChar, "delete the character"),
+    (&["X"], Act::DeleteCharBack, "delete the character before"),
     (
-        &["Shift+Enter", "Alt+Enter", "Ctrl+j"],
+        &["r"],
+        Act::Replace,
+        "replace the character with the next one typed: rx",
+    ),
+    (
+        &["d"],
+        Act::Delete,
+        "delete, with a motion: dw, d$, dd, diw",
+    ),
+    (
+        &["c"],
+        Act::Change,
+        "change, with a motion: cw, c$, cc, ciw",
+    ),
+    (&["D"], Act::DeleteToEnd, "delete to the end of the line"),
+    (&["C"], Act::ChangeToEnd, "change to the end of the line"),
+    (&["p"], Act::Put, "put what was deleted or copied, after"),
+    (&["P"], Act::PutBefore, "put it before"),
+    (&["u"], Act::Undo, "undo"),
+    (&["Ctrl+r"], Act::Redo, "redo"),
+    (&["i"], Act::InsertHere, "write before the cursor"),
+    (&["a"], Act::AppendHere, "write after the cursor"),
+    (&["I"], Act::InsertStart, "write at the start of the line"),
+    (&["A"], Act::AppendEnd, "write at the end of the line"),
+    (&["o"], Act::OpenBelow, "write on a new line below"),
+    (&["O"], Act::OpenAbove, "write on a new line above"),
+];
+
+pub const EDIT: Table = &[
+    (&["Alt+/", "F1"], Act::Help, "show the keys"),
+    (
+        &["Esc"],
+        Act::Save,
+        "done: keep the annotation, or drop it if empty",
+    ),
+    (
+        &["Enter", "Shift+Enter", "Alt+Enter", "Ctrl+j"],
         Act::Newline,
         "start a new line",
     ),
-    (&["Esc"], Act::Cancel, "cancel"),
     (&["Left", "Ctrl+b"], Act::Left, "back a character"),
     (&["Right", "Ctrl+f"], Act::Right, "forward a character"),
     (&["Home", "Ctrl+a"], Act::LineStart, "start of the line"),
     (&["End", "Ctrl+e"], Act::LineEnd, "end of the line"),
+    (&["Alt+Left"], Act::WordBack, "back a word"),
+    (&["Alt+Right"], Act::WordFwd, "forward a word"),
+    (&["Up"], Act::Up, "up a line"),
+    (&["Down"], Act::Down, "down a line"),
     (&["Backspace", "Ctrl+h"], Act::DeleteBack, "delete back"),
     (&["Delete", "Ctrl+d"], Act::DeleteFwd, "delete forward"),
+    (
+        &["Ctrl+w", "Alt+Backspace"],
+        Act::DeleteWordBack,
+        "delete the word before",
+    ),
+    (
+        &["Ctrl+u"],
+        Act::DeleteLineStart,
+        "delete to the start of the line",
+    ),
+    (
+        &["Ctrl+k"],
+        Act::DeleteLineEnd,
+        "delete to the end of the line",
+    ),
 ];
 
 /// Mouse gestures, for the help screen.
@@ -195,6 +327,27 @@ pub const MOUSE: &[(&str, &str)] = &[
 const NAMES: &[(&str, Act)] = &[
     ("down", Act::Down),
     ("up", Act::Up),
+    ("scroll-down", Act::ScrollDown),
+    ("scroll-up", Act::ScrollUp),
+    ("word", Act::WordFwd),
+    ("word-back", Act::WordBack),
+    ("word-end", Act::WordEnd),
+    ("big-word", Act::BigWordFwd),
+    ("big-word-back", Act::BigWordBack),
+    ("big-word-end", Act::BigWordEnd),
+    ("first-char", Act::FirstChar),
+    ("paragraph", Act::ParaFwd),
+    ("paragraph-back", Act::ParaBack),
+    ("find", Act::FindFwd),
+    ("find-back", Act::FindBack),
+    ("till", Act::TillFwd),
+    ("till-back", Act::TillBack),
+    ("find-again", Act::FindAgain),
+    ("find-again-back", Act::FindAgainBack),
+    ("visual", Act::Visual),
+    ("visual-line", Act::VisualLine),
+    ("yank", Act::Yank),
+    ("select-match", Act::SelectMatch),
     ("half-down", Act::HalfDown),
     ("half-up", Act::HalfUp),
     ("page-down", Act::PageDown),
@@ -235,13 +388,32 @@ const NAMES: &[(&str, Act)] = &[
     ("back", Act::Leave),
     ("save", Act::Save),
     ("newline", Act::Newline),
-    ("cancel", Act::Cancel),
     ("left", Act::Left),
     ("right", Act::Right),
     ("line-start", Act::LineStart),
     ("line-end", Act::LineEnd),
     ("delete-back", Act::DeleteBack),
     ("delete-forward", Act::DeleteFwd),
+    ("delete-char", Act::DeleteChar),
+    ("replace", Act::Replace),
+    ("delete-char-back", Act::DeleteCharBack),
+    ("delete-to-end", Act::DeleteToEnd),
+    ("change-to-end", Act::ChangeToEnd),
+    ("put", Act::Put),
+    ("put-before", Act::PutBefore),
+    ("undo", Act::Undo),
+    ("redo", Act::Redo),
+    ("insert", Act::InsertHere),
+    ("append", Act::AppendHere),
+    ("insert-start", Act::InsertStart),
+    ("append-end", Act::AppendEnd),
+    ("open-below", Act::OpenBelow),
+    ("open-above", Act::OpenAbove),
+    ("delete", Act::Delete),
+    ("change", Act::Change),
+    ("delete-word-back", Act::DeleteWordBack),
+    ("delete-line-start", Act::DeleteLineStart),
+    ("delete-line-end", Act::DeleteLineEnd),
 ];
 
 /// One key or several, as written in the config file.
@@ -261,6 +433,8 @@ pub struct KeyConfig {
     pub page: HashMap<String, Binds>,
     #[serde(default)]
     pub list: HashMap<String, Binds>,
+    #[serde(default)]
+    pub band: HashMap<String, Binds>,
     #[serde(default)]
     pub edit: HashMap<String, Binds>,
 }
@@ -286,6 +460,7 @@ impl Mode {
 pub struct Keys {
     pub page: Mode,
     pub list: Mode,
+    pub band: Mode,
     pub edit: Mode,
 }
 
@@ -300,6 +475,7 @@ impl Keys {
         Ok(Keys {
             page: mode(PAGE, &c.page, "page")?,
             list: mode(LIST, &c.list, "list")?,
+            band: mode(BAND, &c.band, "band")?,
             edit: mode(EDIT, &c.edit, "edit")?,
         })
     }
@@ -426,7 +602,7 @@ pub fn help_rows(m: &Mode) -> Vec<(String, Act, &'static str)> {
 /// The part of the help screen a page key is in, in the order they come.
 pub const SECTIONS: &[&str] = &[
     "Moving",
-    "Searching",
+    "Searching and selecting",
     "Viewing",
     "Files",
     "Changes since you last read",
@@ -434,12 +610,42 @@ pub const SECTIONS: &[&str] = &[
     "General",
 ];
 
+/// Whether `act` moves the cursor, so an operator can act up to where it
+/// goes. f, F, t and T are, once their character comes.
+pub fn is_motion(act: Act) -> bool {
+    use Act::*;
+    matches!(
+        act,
+        Down | Up
+            | Left
+            | Right
+            | WordFwd
+            | WordBack
+            | WordEnd
+            | BigWordFwd
+            | BigWordBack
+            | BigWordEnd
+            | LineStart
+            | FirstChar
+            | LineEnd
+            | ParaFwd
+            | ParaBack
+            | Top
+            | Bottom
+            | FindAgain
+            | FindAgainBack
+    )
+}
+
 /// Which of `SECTIONS` a page action is in.
 pub fn section(act: Act) -> usize {
     use Act::*;
     match act {
-        Down | Up | HalfDown | HalfUp | PageDown | PageUp | Top | Bottom => 0,
-        Find | Next | Prev | Escape => 1,
+        Down | Up | Left | Right | WordFwd | WordBack | WordEnd | BigWordFwd | BigWordBack
+        | BigWordEnd | LineStart | FirstChar | LineEnd | ParaFwd | ParaBack | FindFwd
+        | FindBack | TillFwd | TillBack | FindAgain | FindAgainBack | ScrollDown | ScrollUp
+        | HalfDown | HalfUp | PageDown | PageUp | Top | Bottom => 0,
+        Find | Next | Prev | Escape | Visual | VisualLine | Yank | SelectMatch => 1,
         Source | Centre => 2,
         List | PrevFile | NextFile | Close | Pop => 3,
         NextChange | PrevChange | Changes | Flip | MarkRead => 4,
@@ -474,7 +680,14 @@ fn shown(k: &str) -> String {
                     _ => "",
                 })
                 .collect();
-            s.push_str(key);
+            // A capital letter with other modifiers is typed with Shift.
+            match key.chars().collect::<Vec<_>>()[..] {
+                [c] if c.is_ascii_uppercase() && !parts.is_empty() => {
+                    s.push_str("shift-");
+                    s.push(c.to_ascii_lowercase());
+                }
+                _ => s.push_str(key),
+            }
             s
         })
         .collect()
@@ -505,30 +718,41 @@ mod tests {
         // A key that breaks off a sequence still counts.
         assert_eq!(dispatch(m, press("g")), None);
         assert_eq!(dispatch(m, press("j")), Some(Act::Down));
-        assert_eq!(help(&k.page)[6], ("gg Home".into(), "go to the start"));
+        assert_eq!(dispatch(m, press("$")), Some(Act::LineEnd));
+        assert_eq!(dispatch(m, press("0")), Some(Act::LineStart));
+        assert_eq!(dispatch(m, press("{")), Some(Act::ParaBack));
+        assert_eq!(dispatch(m, press(";")), Some(Act::FindAgain));
+        assert_eq!(dispatch(m, press(",")), Some(Act::FindAgainBack));
+        assert_eq!(dispatch(m, press("^")), Some(Act::FirstChar));
+        assert_eq!(dispatch(m, press("Ctrl+s")), Some(Act::Reviewed));
+        assert_eq!(dispatch(m, press("Ctrl+S")), Some(Act::Send));
+        assert_eq!(dispatch(m, press("Alt+s")), Some(Act::MarkRead));
+        assert!(help(&k.page).contains(&("gg Home".into(), "go to the start")));
         assert_eq!(k.page.first(Act::Annotate).as_deref(), Some("a"));
         assert_eq!(
             shown("Ctrl+Alt+Super+J"),
             if cfg!(target_os = "macos") {
-                "ctrl-opt-cmd-J"
+                "ctrl-opt-cmd-shift-j"
             } else {
-                "ctrl-alt-super-J"
+                "ctrl-alt-super-shift-j"
             }
         );
         assert_eq!(shown("Shift+Tab"), "shift-Tab");
+        assert_eq!(shown("Ctrl+S"), "ctrl-shift-s");
+        assert_eq!(shown("G"), "G");
     }
 
     #[test]
     fn the_config_rebinds() {
         let mut k = config(
-            "[page]\nsend-comments = [\"S\", \"Super+S\"]\ncomment = \"x\"\nquit = []\n\
+            "[page]\nsend-comments = [\"S\", \"Super+S\"]\ncomment = \"Ctrl+w\"\nquit = []\n\
              [edit]\nnewline = \"Alt+Enter\"\n",
         )
         .unwrap();
         let m = &mut k.page.map;
         assert_eq!(dispatch(m, press("Super+S")), Some(Act::Send));
         assert_eq!(
-            dispatch(m, press("x")),
+            dispatch(m, press("Ctrl+w")),
             Some(Act::Annotate),
             "taken from close-file"
         );

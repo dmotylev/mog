@@ -39,7 +39,46 @@ pub struct Config {
     /// `crate::styles`. `[colours]` is its old name.
     #[serde(default, alias = "colours", alias = "colors")]
     pub styles: std::collections::BTreeMap<String, String>,
+    /// The mark in the bottom left corner for each mode.
+    #[serde(default)]
+    pub marks: Marks,
 }
+
+/// What shows the mode in the bottom left corner: one cell, or nothing.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Marks {
+    pub normal: Option<String>,
+    pub insert: Option<String>,
+    pub visual: Option<String>,
+}
+
+impl Marks {
+    /// Normal, insert and visual, with the defaults where none is set.
+    pub fn resolve(&self) -> Result<[String; 3], String> {
+        let mut out = [const { String::new() }; 3];
+        for (i, (name, set)) in [
+            ("normal", &self.normal),
+            ("insert", &self.insert),
+            ("visual", &self.visual),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let m = set.clone().unwrap_or_else(|| MARK.into());
+            if unicode_width::UnicodeWidthStr::width(m.as_str()) > 1 {
+                return Err(format!(
+                    "marks: {name} = {m:?} is wider than one cell; use one character, or \"\" for none"
+                ));
+            }
+            out[i] = m;
+        }
+        Ok(out)
+    }
+}
+
+/// The default mark: a dot, its colour telling the mode.
+pub const MARK: &str = "●";
 
 /// `#rrggbb`, `rrggbb` or `#rgb` as red, green and blue.
 pub fn hex(s: &str) -> Result<[u8; 3], String> {
@@ -59,7 +98,7 @@ pub fn hex(s: &str) -> Result<[u8; 3], String> {
 /// A complete config file with every setting commented out at its
 /// default, for `mog --print-config`.
 pub fn sample() -> String {
-    use crate::keys::{EDIT, LIST, PAGE, config_section};
+    use crate::keys::{BAND, EDIT, LIST, PAGE, config_section};
     let styles = || {
         let w = crate::styles::NAMES
             .iter()
@@ -106,7 +145,16 @@ pub fn sample() -> String {
 # #rrggbb, as in "bold white red" or "ul #0000ee"; "normal yellow" is a
 # background only. A lone "#rrggbb" is a tint: a background mixed into your
 # terminal's own, as the defaults are. A lone name, as in Git, colours text.
+# A #rrggbb text colour with no background is darkened or lightened as much
+# as it needs to read on the terminal's background, keeping its hue.
 {styles}
+
+[marks]
+# The mark in the bottom left corner for each mode, in its mode-... style:
+# one character, or "" for none. Typing a search shows no mark.
+# normal = "●"
+# insert = "●"
+# visual = "●"
 
 # Keys, per mode. An action given here loses its default keys, and a key
 # bound here is taken from any other action that had it. One key or a list;
@@ -115,10 +163,12 @@ pub fn sample() -> String {
 
 {page}
 {list}
+{band}
 {edit}"##,
         styles = styles(),
         page = config_section("page", PAGE),
         list = config_section("list", LIST),
+        band = config_section("band", BAND),
         edit = config_section("edit", EDIT),
     )
 }
@@ -269,7 +319,16 @@ mod tests {
             keys.page.first(crate::keys::Act::Annotate).as_deref(),
             Some("a")
         );
-        assert!(s.contains("# send-annotations = \"S\""), "{s}");
+        assert!(s.contains("# send-annotations = \"Ctrl+S\""), "{s}");
+    }
+
+    #[test]
+    fn marks_are_one_cell_or_none() {
+        let c = parse("[marks]\nnormal = \"▖\"\ninsert = \"\"\n").unwrap();
+        assert_eq!(c.marks.resolve().unwrap(), ["▖", "", MARK]);
+        let c = parse("[marks]\nvisual = \"VI\"\n").unwrap();
+        assert!(c.marks.resolve().unwrap_err().contains("visual"));
+        assert!(parse("[marks]\ncommand = \"c\"\n").is_err());
     }
 
     #[test]

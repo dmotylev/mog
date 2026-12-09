@@ -162,6 +162,9 @@ fn csi_key(s: &str) -> Option<Event> {
         (_, "H") => named(Key::Home),
         (_, "F") => named(Key::End),
         ("[", "Z") => key(Key::Tab, Mods::SHIFT),
+        // F1: SS3 P, or CSI P with modifiers. Only F1, for help: F3's
+        // CSI R would read as a cursor position reply.
+        (_, "P") => named(Key::F1),
         ("[", "~") => named(match first? {
             1 | 7 => Key::Home,
             2 => Key::Insert,
@@ -169,6 +172,7 @@ fn csi_key(s: &str) -> Option<Event> {
             4 | 8 => Key::End,
             5 => Key::PageUp,
             6 => Key::PageDown,
+            11 => Key::F1,
             _ => return None,
         }),
         ("[", "u") => named(match first? {
@@ -354,6 +358,8 @@ mod tests {
             // Cmd, Shift on letters and on punctuation, every modifier at
             // once, a shifted key the terminal names.
             "\x1b[115;9u\x1b[115;10u\x1b[47;10u\x1b[106;16u\x1b[97:65;6u",
+            // F1, as SS3, as CSI with Shift, and the old way; Alt+/.
+            "\x1bOP\x1b[1;2P\x1b[11~\x1b[47;3u",
             "\x1b",
             "",
         ] {
@@ -383,6 +389,10 @@ mod tests {
                 k("Super+?"),
                 k("Ctrl+Alt+Super+J"),
                 k("Ctrl+A"),
+                k("F1"),
+                k("Shift+F1"),
+                k("F1"),
+                k("Alt+/"),
                 k("Esc")
             ]
         );
