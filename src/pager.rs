@@ -543,6 +543,8 @@ pub struct Pager {
     pub resume: Option<crate::resume::Resume>,
     /// Quit to start again, as the resume ID given.
     pub restarting: Option<String>,
+    /// The program file this mog was started as, to notice a new one.
+    upgrade: Option<Upgrade>,
     pub args: Vec<String>,
     /// Ended by a signal, as when Rex closes the pane, not by the user.
     signalled: bool,
@@ -646,6 +648,7 @@ impl Pager {
             at_change: None,
             resume: None,
             restarting: None,
+            upgrade: None,
             args: Vec::new(),
             signalled: false,
             styles: Default::default(),
@@ -665,6 +668,91 @@ impl Pager {
     pub fn take_files(&mut self, args: Vec<std::ffi::OsString>) {
         self.retitle = true;
         self.pop_args = args;
+    }
+
+    /// Watches the program file `path` for a new mog, to start again as it
+    /// if `auto`, else to say so.
+    pub fn watch_program(&mut self, path: PathBuf, auto: bool) {
+        let seen = program_stamp(&path);
+        self.upgrade = Some(Upgrade {
+            path,
+            seen,
+            settling: None,
+            auto,
+            ready: false,
+            done: false,
+        });
+    }
+
+    /// A new mog installed, settled and working: starts again as it, or
+    /// says it is there. True to quit for the restart.
+    fn upgraded(&mut self) -> bool {
+        let Some(u) = &mut self.upgrade else {
+            return false;
+        };
+        if !u.ready && !u.done {
+            let now = program_stamp(&u.path);
+            if now.is_none() || now == u.seen {
+                u.settling = None;
+                return false;
+            }
+            // Still being written: wait until it stays the same a while.
+            match &u.settling {
+                Some((s, at)) if *s == now && at.elapsed() >= UPGRADE_SETTLE => {}
+                Some((s, _)) if *s == now => return false,
+                _ => {
+                    u.settling = Some((now, Instant::now()));
+                    return false;
+                }
+            }
+            u.seen = now;
+            u.settling = None;
+            // Off unless asked for: nothing new is run, only said.
+            if !u.auto {
+                u.done = true;
+                self.message = "a new mog is installed: mog --restart starts it".into();
+                return false;
+            }
+            // Only a newer release, signed with the maintainer's key, and
+            // only what you or the system put there, as ssh asks of its keys.
+            let checked = match &u.seen {
+                Some((real, _)) => trusted(real).and_then(|()| {
+                    let v = crate::signed::release(real, crate::signed::RELEASE_KEY)?;
+                    let me = env!("CARGO_PKG_VERSION");
+                    if crate::signed::newer(&v, me) {
+                        Ok(())
+                    } else {
+                        Err(format!("it is mog {v}, not newer than {me}"))
+                    }
+                }),
+                None => Err("it is gone".into()),
+            };
+            if let Err(why) = checked {
+                u.done = true;
+                self.message = format!("a new mog is installed, not restarted: {why}");
+                return false;
+            }
+            // And it must run, or the restart would leave nothing.
+            if std::process::Command::new(&u.path)
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .ok()
+                .is_none_or(|st| !st.success())
+            {
+                return false;
+            }
+            u.ready = true;
+        }
+        // Not while an annotation is being written: once it is done.
+        if !u.ready || self.edit.is_some() {
+            return false;
+        }
+        u.ready = false;
+        u.done = true;
+        self.restart().is_none()
     }
 
     /// Reloads the document whenever `path` changes.
@@ -873,6 +961,11 @@ impl Pager {
                     self.reload(&mut b);
                     st.redraw = true;
                 }
+                let said = self.message.len();
+                if self.upgraded() {
+                    return Ok(());
+                }
+                st.redraw |= self.message.len() != said;
             }
             if st.resized {
                 // Colours may arrive only once a pane is shown.
@@ -3766,6 +3859,52 @@ fn highlight(ln: &Line, query: &str, current: Option<usize>) -> Line {
     out
 }
 
+/// The file a program path leads to, and that file's stamp.
+type ProgramStamp = Option<(PathBuf, (u64, SystemTime))>;
+
+/// A program file being watched for a new mog.
+struct Upgrade {
+    path: PathBuf,
+    /// What it is now: the file it leads to, and that file's stamp.
+    seen: ProgramStamp,
+    /// A new one, and since when it has stayed the same.
+    settling: Option<(ProgramStamp, Instant)>,
+    auto: bool,
+    /// Settled and working, to restart as once nothing is being written.
+    ready: bool,
+    /// Restarted, or said so: once is enough.
+    done: bool,
+}
+
+/// Whether a new program file may be run on its own: owned by the user or
+/// root, and neither it nor its folder writable by others.
+fn trusted(path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let me = rustix::process::getuid().as_raw();
+    let dir = path.parent().unwrap_or(path);
+    for p in [path, dir] {
+        let m = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        if m.uid() != me && m.uid() != 0 {
+            return Err(format!("{} belongs to another user", p.display()));
+        }
+        if m.mode() & 0o022 != 0 {
+            return Err(format!("others can change {}", p.display()));
+        }
+    }
+    Ok(())
+}
+
+/// How long a new program file must stay the same before it is used.
+const UPGRADE_SETTLE: Duration = Duration::from_secs(2);
+
+/// The file `path` leads to, through links such as Homebrew's, and its
+/// stamp: an upgrade changes one or the other.
+fn program_stamp(path: &std::path::Path) -> ProgramStamp {
+    let real = std::fs::canonicalize(path).ok()?;
+    let st = stamp(&real)?;
+    Some((real, st))
+}
+
 fn stamp(path: &std::path::Path) -> Option<(u64, SystemTime)> {
     let m = std::fs::metadata(path).ok()?;
     Some((m.len(), m.modified().ok()?))
@@ -4204,6 +4343,24 @@ mod tests {
         let out = String::from_utf8_lossy(&b);
         assert!(out.contains("i=9,p=2") && out.contains("i=9,p=3"), "{out}");
         assert!(p.inline_placed.is_empty() && p.hover.is_none());
+    }
+
+    #[test]
+    fn only_a_program_others_cannot_change_restarts_on_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("mog-test-trust-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let f = d.join("mog");
+        std::fs::write(&f, "").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(trusted(&f), Ok(()));
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(trusted(&f).unwrap_err().contains("others can change"));
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(trusted(&f).is_err(), "a folder anyone can write to");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
