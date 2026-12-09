@@ -3105,10 +3105,20 @@ impl Pager {
             }
         };
         let block = self.block_at(end);
+        // Where it starts, to tell it from the same words before it.
+        let start = match p {
+            Picked::Flow(s, _) | Picked::Cell { s, .. } => s,
+            Picked::Cells { t, rows, cols } => {
+                let tb = &self.doc.tables[t];
+                (tb.line + tb.rows[rows.0].0, tb.cols[cols.0].0)
+            }
+        };
+        let nth = notes::nth(&self.doc, &quote, start, block, &|i| self.block_at(i));
         self.notes.push(Note {
             quote,
             text: String::new(),
             block,
+            nth,
         });
         self.sel = None;
         self.block = None;
@@ -3811,6 +3821,7 @@ mod tests {
             quote: "Some".into(),
             text: "why?".into(),
             block: 1,
+            nth: 0,
         });
         p.switch(0, &mut b);
         assert_eq!(segs(&p), ["2 files", "1 to review", "0/1 annotations"]);
@@ -4261,6 +4272,7 @@ mod tests {
             quote: quote.into(),
             text: text.into(),
             block: 0,
+            nth: 0,
         };
         // Made last, but starting first: numbered first, banded first.
         p.notes = vec![note("cache", "later"), note("Ship the parser", "earlier")];

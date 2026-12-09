@@ -15,6 +15,8 @@ pub struct Note {
     pub text: String,
     /// The Markdown block it was made in, to tell repeated text apart.
     pub block: usize,
+    /// Which time the quote comes in that block, from 0.
+    pub nth: usize,
 }
 
 /// A stretch of a page, from its first to its last (line, column).
@@ -32,6 +34,30 @@ pub struct Spot {
     pub parts: Vec<Stretch>,
 }
 
+/// Which time `quote`, picked from `start` on and ending in `block`, comes
+/// there: how many times it ends in that block before.
+pub fn nth(
+    f: &Frag,
+    quote: &str,
+    start: (usize, usize),
+    block: usize,
+    block_of: &dyn Fn(usize) -> usize,
+) -> usize {
+    let needle = norm(quote);
+    if needle.is_empty() {
+        return 0;
+    }
+    let (hay, at) = page_text(f);
+    let cell = |byte: usize| {
+        let k = at.partition_point(|&(b, _, _)| b < byte);
+        (at[k].1, at[k].2)
+    };
+    hay.match_indices(needle.as_str())
+        .map(|(s, m)| (cell(s), cell(s + m.len() - 1)))
+        .filter(|&(a, e)| block_of(e.0) == block && a < start)
+        .count()
+}
+
 /// Letters and digits only, lowercased.
 fn norm(s: &str) -> String {
     s.chars()
@@ -41,7 +67,9 @@ fn norm(s: &str) -> String {
 }
 
 /// Finds `note` on page `f`; `block_of` gives the Markdown block of a line.
-pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot {
+/// The letters and digits of a page, lowercased, each with the (byte, line,
+/// column) it came from. mog's own lines, bands and flips, are left out.
+fn page_text(f: &Frag) -> (String, Vec<(usize, usize, usize)>) {
     // The page's letters and digits, each with the cell it came from.
     let mut hay = String::new();
     let mut at = Vec::new();
@@ -49,8 +77,9 @@ pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot 
     let mut read = |i: usize, from: usize, to: usize| {
         let mut col = 0;
         for c in &f.lines[i].cells {
-            // Text shown as removed since the last read is not the file's.
-            if !c.st.removed && (from..to).contains(&col) {
+            // Text shown as removed since the last read is not the file's,
+            // nor are mog's own lines.
+            if !c.st.removed && !f.lines[i].band && !f.lines[i].flip && (from..to).contains(&col) {
                 for ch in c.s.chars().filter(|c| c.is_alphanumeric()) {
                     for low in ch.to_lowercase() {
                         at.push((hay.len(), i, col));
@@ -92,6 +121,11 @@ pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot 
             }
         }
     }
+    (hay, at)
+}
+
+pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot {
+    let (hay, at) = page_text(f);
     let cell = |byte: usize| {
         let k = at.partition_point(|&(b, _, _)| b < byte);
         (at[k].1, at[k].2)
@@ -130,15 +164,28 @@ pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot 
         }
         Some(by.into_iter().map(|(l, (a, b))| ((l, a), (l, b))).collect())
     };
-    let nearest = |n: &str| {
-        hay.match_indices(n)
+    // The quote's own time in its block, when there are enough; else the
+    // one nearest to that block.
+    let nearest = |n: &str, nth: Option<usize>| {
+        let all: Vec<_> = hay
+            .match_indices(n)
             .map(|(s, m)| (span(s, m.len()), lines_of(s, m.len())))
-            .min_by_key(|((a, _), _)| block_of(a.0).abs_diff(note.block))
-            .map(|(q, ls)| match ls {
-                // Out of page order: from its first line to its last.
-                Some(ls) => ((ls[0].0, ls[ls.len() - 1].1), Some(ls)),
-                None => (q, None),
-            })
+            .collect();
+        nth.and_then(|k| {
+            all.iter()
+                .filter(|((_, e), _)| block_of(e.0) == note.block)
+                .nth(k)
+                .cloned()
+        })
+        .or_else(|| {
+            all.into_iter()
+                .min_by_key(|((a, _), _)| block_of(a.0).abs_diff(note.block))
+        })
+        .map(|(q, ls)| match ls {
+            // Out of page order: from its first line to its last.
+            Some(ls) => ((ls[0].0, ls[ls.len() - 1].1), Some(ls)),
+            None => (q, None),
+        })
     };
     // Each line of the quote in turn, as a table column is on the page.
     let pieces = || {
@@ -168,7 +215,7 @@ pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot 
         parts.extend(ls.into_iter().flatten());
         q
     };
-    let found = match nearest(&needle).filter(|_| !needle.is_empty()) {
+    let found = match nearest(&needle, Some(note.nth)).filter(|_| !needle.is_empty()) {
         Some(q) => Some(keep(q)),
         None => match pieces() {
             Some(p) => {
@@ -178,7 +225,7 @@ pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot 
             None => tries[1..]
                 .iter()
                 .filter(|n| !n.is_empty())
-                .find_map(|n| nearest(n))
+                .find_map(|n| nearest(n, None))
                 .map(keep),
         },
     };
@@ -573,6 +620,7 @@ mod tests {
             quote: quote.into(),
             text: "why?".into(),
             block,
+            nth: 0,
         }
     }
 
@@ -614,6 +662,64 @@ mod tests {
         assert_eq!(cell.after, t.line + t.lines - 1, "under the table");
         let gone = locate(&f, &note("not there at all", 2), &block);
         assert_eq!((gone.quote, gone.after), (None, t.line + t.lines - 1));
+    }
+
+    #[test]
+    fn the_same_words_twice_in_a_block_are_told_apart() {
+        let src = "DNS-01 validation needs certificate access and would\n\
+                   require DNS provider credentials from the team that\n\
+                   manages DNS.\n";
+        let f = page(src, 60);
+        let block = |i: usize| f.lines[i].src;
+        // Where "DNS" comes, in page order.
+        let dns: Vec<(usize, usize)> = (0..f.lines.len())
+            .flat_map(|l| {
+                let t = f.lines[l].plain();
+                t.match_indices("DNS")
+                    .map(|(b, _)| (l, t[..b].chars().count()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(dns.len(), 3, "{dns:?}");
+        let (first, second, third) = (dns[0], dns[1], dns[2]);
+        // Picking the second, then the third.
+        let k = nth(&f, "DNS", second, 0, &block);
+        assert_eq!(k, 1);
+        let spot = locate(
+            &f,
+            &Note {
+                nth: k,
+                ..note("DNS", 0)
+            },
+            &block,
+        );
+        assert_eq!(spot.quote.unwrap().0, second);
+        let k = nth(&f, "DNS", third, 0, &block);
+        assert_eq!(
+            locate(
+                &f,
+                &Note {
+                    nth: k,
+                    ..note("DNS", 0)
+                },
+                &block
+            )
+            .quote
+            .unwrap()
+            .0,
+            third
+        );
+        assert_eq!(locate(&f, &note("DNS", 0), &block).quote.unwrap().0, first);
+        // Fewer times than it was: the nearest, as before.
+        let spot = locate(
+            &f,
+            &Note {
+                nth: 5,
+                ..note("DNS", 0)
+            },
+            &block,
+        );
+        assert_eq!(spot.quote.unwrap().0, first);
     }
 
     #[test]
