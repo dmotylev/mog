@@ -25,13 +25,13 @@ jobs:
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No build cache: one written by other runs could change what ships.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable, 2026-11-15
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
       - name: Check the tag matches Cargo.toml
         shell: bash
         run: |
@@ -45,7 +45,7 @@ jobs:
           mkdir "$name"
           cp target/${{ matrix.target }}/release/mog README.md LICENSE fonts/LICENSE-Go-fonts "$name/"
           tar czf "$name.tar.gz" "$name"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
           path: mog-*.tar.gz
@@ -54,19 +54,21 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    # Waits for the owner's approval; the environment only takes v* tags.
+    environment: release
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
       - name: Checksums
         working-directory: dist
         run: sha256sum mog-*.tar.gz > SHA256SUMS
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/mog-*.tar.gz
       - name: Publish
@@ -76,14 +78,11 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/*
           --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
           --title "mog $GITHUB_REF_NAME"
-
-  homebrew:
-    # Writes Formula/mog.rb in dmotylev/homebrew-tap. Needs the TAP_TOKEN
-    # secret: a fine-grained token with contents write on that repository.
-    needs: release
-    runs-on: ubuntu-latest
-    steps:
-      - name: Write the formula
+      # Writes Formula/mog.rb in dmotylev/homebrew-tap. Needs the TAP_TOKEN
+      # secret of the release environment: a fine-grained token with
+      # contents write on that repository only. In this job, so one approval
+      # covers the release and the formula.
+      - name: Homebrew formula
         env:
           GH_TOKEN: ${{ secrets.TAP_TOKEN }}
           REPO: ${{ github.repository }}
@@ -94,7 +93,7 @@ jobs:
           fi
           tag=$GITHUB_REF_NAME
           version=${tag#v}
-          GH_TOKEN=${{ github.token }} gh release download "$tag" --repo "$REPO" --pattern SHA256SUMS
+          cp dist/SHA256SUMS .
           sum() { awk -v f="mog-$tag-$1.tar.gz" '$2 == f { print $1 }' SHA256SUMS; }
           url="https://github.com/$REPO/releases/download/$tag/mog-$tag"
           cat > mog.rb <<RUBY
