@@ -43,6 +43,9 @@ pub struct Saved {
     pub quote: String,
     pub text: String,
     pub block: usize,
+    /// Which time the quote comes in its block.
+    #[serde(default)]
+    pub nth: usize,
 }
 
 impl From<&Note> for Saved {
@@ -51,6 +54,7 @@ impl From<&Note> for Saved {
             quote: n.quote.clone(),
             text: n.text.clone(),
             block: n.block,
+            nth: n.nth,
         }
     }
 }
@@ -61,6 +65,7 @@ impl From<&Saved> for Note {
             quote: s.quote.clone(),
             text: s.text.clone(),
             block: s.block,
+            nth: s.nth,
         }
     }
 }
@@ -339,6 +344,7 @@ mod tests {
                     quote: "q".into(),
                     text: "t".into(),
                     block: 2,
+                    nth: 0,
                 }],
                 from: Some("block:1".into()),
                 review: true,
