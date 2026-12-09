@@ -86,6 +86,9 @@ pub enum Msg {
     /// files open; a close is answered `ok` if the file was open, and a
     /// list with the files, as JSON.
     Open(Open, Option<Sender<String>>),
+    /// `mog --restart` asks this mog to start again as it is; answered
+    /// `ok`, or why not.
+    Restart(Sender<String>),
 }
 
 type Loader = Box<dyn Fn() -> Result<String, String>>;
@@ -538,6 +541,8 @@ pub struct Pager {
     /// Coming back after Rex restarts, when Rex offers it, and the options
     /// to come back with.
     pub resume: Option<crate::resume::Resume>,
+    /// Quit to start again, as the resume ID given.
+    pub restarting: Option<String>,
     pub args: Vec<String>,
     /// Ended by a signal, as when Rex closes the pane, not by the user.
     signalled: bool,
@@ -640,6 +645,7 @@ impl Pager {
             announce: true,
             at_change: None,
             resume: None,
+            restarting: None,
             args: Vec::new(),
             signalled: false,
             styles: Default::default(),
@@ -925,6 +931,12 @@ impl Pager {
             }
             Msg::Open(o, answer) => {
                 st.quit |= self.request(o, answer, b);
+                st.redraw = true;
+            }
+            Msg::Restart(answer) => {
+                let why = self.restart();
+                st.quit |= why.is_none();
+                let _ = answer.send(why.unwrap_or_else(|| "ok".into()));
                 st.redraw = true;
             }
             Msg::Signal(SIGWINCH) => st.settle = Some(Instant::now() + Duration::from_millis(70)),
@@ -3429,6 +3441,28 @@ impl Pager {
         }
         st.cur = st.cur.min(st.files.len().saturating_sub(1));
         st
+    }
+
+    /// Saves this mog's state to start again from it, as `mog --resume`,
+    /// and sets it to quit for that. Why not, if it cannot.
+    fn restart(&mut self) -> Option<String> {
+        if self.edit.is_some() {
+            self.finish_edit(true);
+        }
+        let st = self.resume_state();
+        if st.files.is_empty() {
+            let why = "it shows piped input, which cannot be read again";
+            self.message = format!("not restarted: {why}");
+            return Some(why.into());
+        }
+        let r = self
+            .resume
+            .get_or_insert_with(|| crate::resume::Resume::new(String::new(), None, None));
+        r.save(&st);
+        self.restarting = Some(r.id.clone());
+        // Not quit by the user: Rex's record stays, for the new mog.
+        self.signalled = true;
+        None
     }
 
     /// Saves the state for resuming, if it changed.

@@ -47,6 +47,10 @@ mog --pane path/to/doc.md        # opens a pane on the right, prints its block I
 - `mog --close path/to/doc.md` closes one file and leaves the others open.
   `rex block close "$id"`, with the printed ID, closes the pane and all its
   files. Never close your own pane (`$REX_BLOCK`).
+- `mog --restart` restarts every running mog in place as the mog now
+  installed, keeping its files, views and annotations. Run it after
+  upgrading mog, as when you reload your own skills, if the user asks for
+  the new version.
 - `--new` opens a separate pane, only when the user asks for one.
 - A placement only applies when a new pane opens; with a mog pane already
   in the tab, the file goes there.

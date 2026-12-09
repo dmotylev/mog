@@ -259,8 +259,16 @@ fn prune(dir: &Path) {
     }
 }
 
+/// Forgets the saved state of `id`, once read by a mog restarted outside
+/// Rex's protocol, which has no record to keep it for.
+pub fn discard(id: &str) {
+    if let Some(file) = state_file(id) {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
 /// `mog` if the PATH finds this program by that name, else its path.
-fn program() -> String {
+pub fn program() -> String {
     let me = std::env::current_exe().ok();
     let real = me.as_ref().and_then(|p| std::fs::canonicalize(p).ok());
     let on_path = std::env::var_os("PATH").is_some_and(|path| {
