@@ -267,6 +267,17 @@ pub fn discard(id: &str) {
     }
 }
 
+/// The file `program`, as `program()` gives it, runs.
+pub fn program_file(program: &str) -> Option<PathBuf> {
+    if program.contains('/') {
+        return Some(PathBuf::from(program));
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(program))
+        .find(|p| p.is_file())
+}
+
 /// `mog` if the PATH finds this program by that name, else its path.
 pub fn program() -> String {
     let me = std::env::current_exe().ok();

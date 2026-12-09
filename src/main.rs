@@ -15,6 +15,7 @@ mod pager;
 mod raster;
 mod remote;
 mod resume;
+mod signed;
 mod styles;
 mod term;
 
@@ -315,6 +316,7 @@ fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
     let mut gfx = Gfx::new(heads, jobs, dir, theme, images);
     gfx.centre = cfg.centre.unwrap_or(true);
     gfx.remote = cfg.remote_images.unwrap_or(true);
+    let restart_on_upgrade = cfg.restart_on_upgrade.unwrap_or(false);
     let mut pager = Pager::new(name, key, load, src, gfx);
     pager.from = std::env::var("MOG_FROM").ok();
     if cli.review {
@@ -351,6 +353,9 @@ fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
         pager.take_files(pass_on(&cli));
     }
     let _control = ipc::control(tx.clone()).ok();
+    if let Some(f) = resume::program_file(&program) {
+        pager.watch_program(f, restart_on_upgrade);
+    }
     // For resuming, by Rex or after a restart.
     pager.args = resume_args(&cli);
     pager.run(tty, tx, rx)?;

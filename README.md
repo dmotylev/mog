@@ -42,10 +42,14 @@ brew install dmotylev/tap/mog
 
 Or download a binary for macOS on Apple silicon, or Linux on x86-64 or arm64,
 from [Releases](https://github.com/dmotylev/mog/releases), and put `mog`
-somewhere on your `PATH`. Each archive has a build provenance attestation:
+somewhere on your `PATH`, with `mog.minisig2` beside it. Each archive has a
+build provenance attestation, and from 0.9 each `mog` is signed with
+[Minisign](https://jedisct1.github.io/minisign/) 2, whose SLH-DSA signatures
+are expected to hold even against quantum computers:
 
 ```sh
 gh attestation verify mog-*.tar.gz --repo dmotylev/mog
+minisign -Vm mog -P U0xFmC9VMlPlLS/6Ps9neeZra78XJcDs47DjRyf5oALL307KDREXC/67
 ```
 
 Or build it with Rust 1.95 or later:
@@ -57,6 +61,13 @@ cargo install --git https://github.com/dmotylev/mog
 After an upgrade, `mog --restart` starts every running mog again as the new
 version, in place, with its files, views and unsent annotations. Mogs from
 before 0.8 do not know it: quit and open those again.
+
+A running mog notices a new mog installed and says so. With
+`restart-on-upgrade = true` in the settings, it starts again as it by
+itself, once you are not writing an annotation, but only as a newer release
+signed with the maintainer's key, owned by you or the system and not
+writable by others. Builds of your own are not signed: for those, use
+`mog --restart`.
 
 ## Use
 
