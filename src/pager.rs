@@ -2081,7 +2081,23 @@ impl Pager {
             dim: true,
             ..Style::default()
         };
-        let mut lines = vec![cells("mog keys", &accent), vec![]];
+        // Which mog this is, to tell after an upgrade, and what one is.
+        let mut what = cells(
+            "mog",
+            &Style {
+                italic: true,
+                ..dim.clone()
+            },
+        );
+        what.extend(cells(
+            " (n.): a cat, especially one that does not have a pedigree.",
+            &dim,
+        ));
+        let mut lines = vec![
+            cells(&format!("mog {}", env!("CARGO_PKG_VERSION")), &accent),
+            what,
+            vec![],
+        ];
         if groups.is_empty() {
             lines.push(cells(
                 &format!("No keys match \"{}\".", self.help_query),
@@ -4361,6 +4377,19 @@ mod tests {
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(trusted(&f).is_err(), "a folder anyone can write to");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_help_says_which_mog_it_is() {
+        let p = pager(0, vec![]);
+        let text = |l: &Vec<Cell>| l.iter().map(|c| c.s.as_str()).collect::<String>();
+        let lines = p.help_lines();
+        assert_eq!(
+            text(&lines[0]),
+            format!("mog {}", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(text(&lines[1]).starts_with("mog (n.): a cat"));
+        assert!(lines[1][0].st.italic && !lines[1][4].st.italic, "only mog");
     }
 
     #[test]
