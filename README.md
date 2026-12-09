@@ -79,25 +79,34 @@ some-command | mog
 
 | Key | Action |
 | --- | --- |
-| `j` `k` `↓` `↑` `Enter` `ctrl-e` `ctrl-y` | Scroll a line |
-| `ctrl-d` `ctrl-u` `d` `u` | Scroll half a page |
-| `ctrl-f` `ctrl-b` `f` `b` `Space` `PgDn` `PgUp` | Scroll a page |
+| `h` `j` `k` `l` and the arrows, `Enter` | Move the cursor, as in vim; the view follows it |
+| `w` `b` `e` `W` `B` `E` | Next word, back a word, end of the word; the capitals go by WORD, anything between blanks |
+| `0` `^` `$` | Start of the line, its first character, its end |
+| `{` `}` | Previous and next blank line |
+| `f` `F` `t` `T`, then a character; `;` `,` | Onto it or up to it on the line, forward or back; repeat, or repeat the other way |
+| `ctrl-e` `ctrl-y` | Scroll the view a line, the cursor staying put while it can |
+| `ctrl-d` `ctrl-u` | Down or up half a page |
+| `ctrl-f` `ctrl-b` `Space` `PgDn` `PgUp` | Down or up a page |
 | `gg` `G` `Home` `End` | Go to the start or end |
-| `/` `n` `N` | Search, next and previous match; matches are highlighted |
+| `/` `n` `N` | Search from the cursor, next and previous match; matches are highlighted |
+| `v` `V` | Select from the cursor as it moves, by characters or by whole lines; the same key again, or `Esc`, stops |
+| `y` | Copy the selection (OSC 52) |
+| `gn` | Select the search match under the cursor, or the next one |
 | Drag with the mouse | Select; letting go copies (OSC 52). The selection scrolls with the text |
 | Drag in a table | Inside one cell, selects that cell's text only; across cells, whole cells, copied as tab-separated values that paste into a spreadsheet |
 | Double-click a table cell | Copy the cell; on a header, its whole column. Triple-click copies the row |
 | Mouse wheel | Scroll three lines |
 | `Esc` | Clear the search highlight and the selection |
+| Click | Put the cursor there |
 | `s` | Switch between the page and its Markdown source |
-| `c` | Centre pictures, diagrams and tables, or align them left |
+| `alt-c` | Centre pictures, diagrams and tables, or align them left |
 | `r` | Reload the file (also automatic when it changes) |
 | `Tab` | List the open files, starting at the one shown before: `Tab` `Shift-Tab` `j` `k` `gg` `G` move, `Enter` or a click shows one, `x` closes it, `o` moves it out, `Esc` goes back |
 | `[` `]` | Previous and next file |
-| `x` | Close the file; closing the last one quits |
-| `o` | Move the file to a Rex pane of its own (also in the list) |
+| `ctrl-w` | Close the file; closing the last one quits |
+| `ctrl-o` | Move the file to a Rex pane of its own (also in the list) |
 | `ctrl-l` | Redraw the screen |
-| `?` | Show the keys, by what they do; `/` there searches them |
+| `?` `F1` `alt-/` | Show the keys, by what they do, those in force where you are first; `/` there searches them. While writing an annotation, `F1` or `alt-/` |
 | `q` `ZZ` | Quit |
 
 Counts work as in vim: `5j`, `3ctrl-d`.
@@ -190,9 +199,10 @@ only if Rex does not use the combination itself.
 
 | Mode | Actions |
 | --- | --- |
-| `page` | `down` `up` `half-down` `half-up` `page-down` `page-up` `top` `bottom` `search` `next-match` `prev-match` `clear` `source` `centre` `reload` `redraw` `list-files` `prev-file` `next-file` `close-file` `pop-out` `annotate` `toggle-annotations` `send-annotations` `reviewed` `next-change` `prev-change` `toggle-changes` `flip-pictures` `mark-read` `help` `quit` |
+| `page` | `down` `up` `left` `right` `visual` `visual-line` `yank` `select-match` `word` `word-back` `word-end` `big-word` `big-word-back` `big-word-end` `line-start` `first-char` `line-end` `paragraph` `paragraph-back` `find` `find-back` `till` `till-back` `find-again` `find-again-back` `scroll-down` `scroll-up` `half-down` `half-up` `page-down` `page-up` `top` `bottom` `search` `next-match` `prev-match` `clear` `source` `centre` `reload` `redraw` `list-files` `prev-file` `next-file` `close-file` `pop-out` `annotate` `toggle-annotations` `send-annotations` `reviewed` `next-change` `prev-change` `toggle-changes` `flip-pictures` `mark-read` `help` `quit` |
 | `list` | `down` `up` `next` `prev` `top` `bottom` `show` `close-file` `pop-out` `back` |
-| `edit` | `save` `newline` `cancel` `left` `right` `line-start` `line-end` `delete-back` `delete-forward` |
+| `band` | `insert` `append` `insert-start` `append-end` `open-below` `open-above` `delete-char` `delete-char-back` `replace` `delete` `change` `delete-to-end` `change-to-end` `put` `put-before` `undo` `redo` |
+| `edit` | `save` `newline` `left` `right` `word-back` `word` `up` `down` `line-start` `line-end` `delete-back` `delete-forward` `delete-word-back` `delete-line-start` `delete-line-end` |
 
 The names before 0.7, `comment`, `toggle-comments` and `send-comments`, still
 work.
@@ -219,7 +229,7 @@ run instead.
 printing the pane's block ID. Quitting mog closes the pane. If the Rex tab
 already has a mog pane, the file opens there instead, next to the files it
 already shows, and that pane is focused; `Tab` lists them and `[` `]` step
-through them, `x` closes one and `o` moves one to a pane of its own.
+through them, `ctrl-w` closes one and `ctrl-o` moves one to a pane of its own.
 `--new` or `reuse = false` opens a pane per file. Piped input
 works too; mog keeps it in a private temporary file that it deletes after
 reading.
@@ -242,45 +252,83 @@ rex block close "$(mog --pane notes.md)"   # the printed ID closes the pane
 
 When the agent shows you a document, you can answer it passage by passage.
 
-Select some text and press `a`. A band opens under it, across the pane:
-write your annotation there. `Enter` saves it, `Shift+Enter` starts a new
-line and `Esc` cancels. Annotate as many passages, in as many files, as
-you like. The annotated text stays tinted, and clicking a band edits it.
+Select some text, or put the cursor on a word, and press `a`. A band opens
+under it, across the pane, and you write your annotation there, in insert
+mode: `Enter` starts a new line, and the keys of a shell prompt move and
+delete: the arrows, `Alt-←` `Alt-→` by words, `Home` `End` or `ctrl-a`
+`ctrl-e`, `ctrl-w` the word before, `ctrl-u` and `ctrl-k` to the line's start
+and end. `Esc` keeps it and goes back to normal mode, on the band.
+
+The page is read-only; a band is text you edit as in vim. With the cursor
+on a band, the motions you move with on the page move in it, `v` and `V`
+select in it, and vim's commands change it. Off a band, the same keys keep
+their page meanings. Annotate as many passages, in as many files, as you
+like. The annotated text stays tinted; `a` on it, or a click on its band,
+edits the annotation again.
+
+| On a band | Action |
+| --- | --- |
+| `i` `a` `I` `A` `o` `O` | Write before or after the cursor, at the line's start or end, or on a new line below or above |
+| `x` `X` | Delete the character, or the one before |
+| `r` | Replace the character with the next one typed; `3rx` three of them |
+| `d` `c` `y` with a motion | Delete, change or copy: `dw`, `c$`, `y}`, `d2j`; twice for whole lines, `dd` `cc` `yy`; `iw` `aw` for a word, as in `ciw` |
+| `D` `C` | Delete or change to the line's end |
+| `p` `P` | Put what was deleted or copied after or before the cursor; whole lines go below or above |
+| `u` `ctrl-r` | Undo and redo |
+| `v` `V`, then `d` `x` `c` `y` | Select in the band, and delete, change or copy it |
+
+`y` copies on the page too, with a motion as on a band: `yw`, `y$`, `yy`.
+What `y` copies goes to the clipboard as well, so `cmd-v` pastes it while
+writing. What `x`, `d` or `c` take stays in mog, for `p`, and leaves your
+clipboard alone.
 Each annotation is numbered, down the page: the number is in front of the
 text and at the start of its band, so you can tell bands apart. The text
 of the annotation you are writing stands out in the colours of the current
-search match. Saving an annotation empty deletes it.
+search match. An annotation left empty is deleted.
 
 | Key | Action |
 | --- | --- |
-| `a` | Annotate the selected text |
-| `C` | Show or hide the annotation bands |
-| `S` | Paste all annotations into the agent's pane |
-| `R` | Done reviewing this file: paste its annotations, or say there are none |
+| `a` | Annotate the selection, or the word under the cursor; on an annotation's text, edit it |
+| `ctrl-a` | Show or hide the annotation bands |
+| `ctrl-shift-s` | Paste all annotations, of every file, into the agent's pane |
+| `ctrl-s` | Done reviewing this file: paste its annotations, or say there are none |
 
-`S` pastes each file's annotations into the Rex pane that showed you the
+`ctrl-shift-s` pastes each file's annotations into the Rex pane that showed you the
 file, without pressing Enter there, so you can add to it before sending.
 Each annotation comes with the text it is about and its line numbers in the
 file. mog then forgets them. Annotations stay with their text when the file
 changes, and show in the Markdown source view (`s`) too. An annotation whose
 text is gone is still sent, marked as such.
 
-`Shift+Enter` needs a terminal with the Kitty keyboard protocol, as Rex
-has; elsewhere use `Alt+Enter` or `ctrl-j`.
-
 An agent that wants your feedback, not just to show you something, opens
 the file with `--review`. The file list marks it `review` until you
-answer: by pasting its annotations, with `S` or `R`, or with `R` alone, which
+answer: by pasting its annotations, with `ctrl-shift-s` or `ctrl-s`, or with `ctrl-s` alone, which
 tells the agent you reviewed it with no annotations. Review marks and unsent
 annotations come back after Rex restarts.
 
-The bottom line says, quietly and only when there is something to say,
-from all files to this one: how many are open and how many of them wait
-for your review, the annotations on this file and in all, whether this file
-needs your review, and where you are in it: `━` is what is on screen, `─` what is above and below it.
+The bottom left corner shows the mode as a dot `●` in its colour:
+blue normal, gold insert while writing an annotation, in the colour of
+annotated text, and purple visual (`[marks]` sets another character for each
+mode, or none); a search being typed takes the whole line. The colours are
+fixed rather than your theme's, whose blue may well be purple, and
+`[styles]` sets them as `mode-normal`, `mode-insert` and `mode-visual`;
+insert follows `highlight` unless set. A text colour
+given as `#rrggbb`, these or yours, is darkened or lightened just enough to
+read on your terminal's background, keeping its hue: the pastels stay as they
+are on a dark theme and deepen on a light one. The cursor
+is a block to move and select with, and a bar to write with: an annotation
+or a search. With nothing else to say, at the start and after a key that does
+nothing, the bottom line says `alt-/` shows the keys, until the next key; an
+empty annotation says the same, after how to keep it, shortened to fit.
+Before the status, the keys of a command
+not finished yet show, as vim's showcmd; the status says, quietly and only
+when there is something to say, from all files to this one: how many are
+open and how many of them wait for your review, the annotations on this
+file and in all, whether this file needs your review, and where you are in
+it: `━` is what is on screen, `─` what is above and below it.
 
 ```text
-3 files  2 to review  1/4 annotations  needs review  ───━━━────
+●                    2g  3 files  2 to review  1/4 annotations  needs review  ───━━━────
 ```
 
 ### See what changed
@@ -293,19 +341,19 @@ word and wrapped again. A changed table, code block, heading or diagram
 shows its old version above the new one. mog follows the file by its path,
 so it does not matter how the agent writes it: in place, or to a copy
 renamed over the old file. A picture file replaced under an unchanged
-link shows as changed too, and `F` flips changed pictures and diagrams to
+link shows as changed too, and `alt-p` flips changed pictures and diagrams to
 how they were: mog keeps a private copy of each local picture up to 8 MB
 when you read a file, in its cache, never next to your files.
 
 | Key | Action |
 | --- | --- |
 | `)` `(` | Next and previous change |
-| `D` | Show or hide the changes |
-| `F` | Flip changed pictures and diagrams: as they are, or as they were |
-| `M` | Mark the file as read, so its changes clear |
+| `alt-d` | Show or hide the changes |
+| `alt-p` | Flip changed pictures and diagrams: as they are, or as they were |
+| `alt-s` | Mark the file as read, so its changes clear |
 
 The first time mog shows a file, that version is the one you have read.
-Sending your annotations with `S` marks the files you annotated as read, so
+Sending your annotations with `ctrl-shift-s` marks the files you annotated as read, so
 the agent's answer shows as changes to what you annotated. mog cannot
 tell who changed a file, so your own edits show too, until you mark them
 read. The file list (`Tab`) marks files with unread changes.

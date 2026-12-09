@@ -167,6 +167,11 @@ pub fn locate(f: &Frag, note: &Note, block_of: &dyn Fn(usize) -> usize) -> Spot 
     // The quote's own time in its block, when there are enough; else the
     // one nearest to that block.
     let nearest = |n: &str, nth: Option<usize>| {
+        // A quote of no letters or digits, such as "?", is found nowhere:
+        // the empty string would match everywhere, past the end too.
+        if n.is_empty() {
+            return None;
+        }
         let all: Vec<_> = hay
             .match_indices(n)
             .map(|(s, m)| (span(s, m.len()), lines_of(s, m.len())))
@@ -436,6 +441,7 @@ pub fn tag(
     }
 }
 
+#[cfg(test)]
 /// A band of `w` columns showing `text`, numbered `label`, with a cursor
 /// at char `cursor` while it is being edited. `src` is what its lines say
 /// they belong to. An empty band being edited shows `hint`.
@@ -447,6 +453,30 @@ pub fn band(
     src: usize,
     hint: &str,
 ) -> Vec<Line> {
+    band_rows(text, label, w, cursor, src, hint).0
+}
+
+/// Which characters of an annotation a row of its band shows: the first
+/// and one past the last, and the column of each.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Row {
+    pub start: usize,
+    pub end: usize,
+    pub cols: Vec<(usize, usize)>,
+    /// The column the text starts at, past the number.
+    pub lead: usize,
+}
+
+/// `band`, with where each row's characters are in `text`.
+pub fn band_rows(
+    text: &str,
+    label: &str,
+    w: usize,
+    cursor: Option<usize>,
+    src: usize,
+    hint: &str,
+) -> (Vec<Line>, Vec<Row>) {
+    let mut map = Vec::new();
     let st = Style {
         band: true,
         ..Style::default()
@@ -526,12 +556,44 @@ pub fn band(
                 rows.push(c);
             }
         }
+        // The cells in order are the paragraph's characters, less spaces
+        // where a row broke, then perhaps the cursor after its end.
+        let chars: Vec<char> = para.chars().collect();
+        let mut j = 0;
         for row in rows {
             let lead = if out.is_empty() {
                 first.clone()
             } else {
                 " ".repeat(indent)
             };
+            let mut r = Row {
+                start: k + j,
+                lead: indent,
+                ..Row::default()
+            };
+            let mut col = indent;
+            for c in &row {
+                let ch = c.s.chars().next().unwrap_or(' ');
+                if !c.st.dim {
+                    while j < n && chars[j] != ch && chars[j].is_whitespace() {
+                        j += 1;
+                    }
+                }
+                if placeholder || c.st.dim {
+                    r.cols.push((col, k));
+                } else if j < n && chars[j] == ch {
+                    r.cols.push((col, k + j));
+                    j += 1;
+                } else {
+                    r.cols.push((col, k + n));
+                }
+                col += c.w;
+            }
+            r.end = k + j;
+            if let Some(&(_, i)) = r.cols.first() {
+                r.start = i;
+            }
+            map.push(r);
             let mut ln = cells(&lead, &st);
             ln.extend(row);
             out.push(Line {
@@ -543,9 +605,12 @@ pub fn band(
                 ..Line::default()
             });
         }
+        if let Some(last) = map.last_mut() {
+            last.end = k + n;
+        }
         k += n + 1;
     }
-    out
+    (out, map)
 }
 
 /// Inserts bands, each under its line, keeping pictures and tables where
@@ -720,6 +785,28 @@ mod tests {
             &block,
         );
         assert_eq!(spot.quote.unwrap().0, first);
+    }
+
+    #[test]
+    fn band_rows_say_which_characters_they_show() {
+        // "one two three" wraps at 9 columns of text: 2 lead, 2 margin.
+        let (lines, rows) = band_rows("one two three\n\nend", "¹", 13, None, 0, "");
+        assert_eq!(lines.len(), rows.len());
+        let shown = |r: &Row| r.cols.iter().map(|&(_, i)| i).collect::<Vec<_>>();
+        assert_eq!(rows[0].start, 0);
+        assert_eq!(rows[0].cols[0], (3, 0), "after the label");
+        assert_eq!(shown(&rows[0]), (0..7).collect::<Vec<_>>());
+        assert_eq!(rows[1].cols[0].1, 8, "the space at the break is skipped");
+        assert_eq!((rows[1].start, rows[1].end), (8, 13));
+        assert!(
+            rows[2].cols.is_empty() && rows[2].start == 14,
+            "an empty line"
+        );
+        assert_eq!(rows[2].lead, 3, "its text would start past the number");
+        assert_eq!(shown(&rows[3]), [15, 16, 17]);
+        // The cursor after the end maps to the end.
+        let (_, rows) = band_rows("ab", "", 30, Some(2), 0, "");
+        assert_eq!(rows[0].cols.last(), Some(&(MARGIN + 2, 2)));
     }
 
     #[test]

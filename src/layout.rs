@@ -48,6 +48,9 @@ pub struct Style {
     /// A comment's number by the text it is about: shown, but not part of
     /// the text, so never copied or searched.
     pub tag: bool,
+    /// The mode's block on the bottom line: 1 normal, 2 insert, 3 visual,
+    /// 4 command.
+    pub mode: u8,
     /// Text of the comment being written.
     pub editing: bool,
     /// A background with this percent of the text colour mixed in, for

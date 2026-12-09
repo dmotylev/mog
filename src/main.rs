@@ -1,8 +1,10 @@
 //! mog pages Markdown in a terminal with kitty graphics: large headings,
 //! Mermaid diagrams and images are pictures, the rest is text.
 
+mod bandtext;
 mod changes;
 mod config;
+mod cursor;
 mod highlight;
 mod images;
 mod ipc;
@@ -341,6 +343,7 @@ fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
     }
     pager.keys = keys::Keys::new(&cfg.keys)?;
     pager.styles = styles;
+    pager.marks = cfg.marks.resolve()?;
     if let Some(p) = cli.file.as_ref().filter(|_| !stdin && !cli.delete_file) {
         pager.watch(p.clone());
     }

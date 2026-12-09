@@ -1,7 +1,9 @@
 //! How mog marks things on the page, set in the config's `[styles]` in
 //! Git's colour syntax: effects, then a text colour and a background, as
 //! in `"bold white red"` or `"ul #0000ee"`. A lone `#rrggbb` is a tint: a
-//! background mixed into the terminal's own, as the defaults are.
+//! background mixed into the terminal's own, as the defaults are. A
+//! `#rrggbb` text colour with no background of its own is made readable
+//! over the terminal's: see [`readable`].
 
 use std::io::Write;
 
@@ -35,11 +37,16 @@ pub struct Styles {
     pub added: Paint,
     pub removed: Paint,
     pub selection: Paint,
+    /// The mode, at the left of the bottom line, as Neovim's status lines
+    /// show it.
+    pub mode_normal: Paint,
+    pub mode_insert: Paint,
+    pub mode_visual: Paint,
 }
 
 /// The names in the config, what each is for, and its default as written
 /// there.
-pub const NAMES: [(&str, &str, &str); 8] = [
+pub const NAMES: [(&str, &str, &str); 11] = [
     ("highlight", "behind annotated text", "#ffd628"),
     ("band", "annotation bands", "#aa8700"),
     (
@@ -60,6 +67,18 @@ pub const NAMES: [(&str, &str, &str); 8] = [
         "#e64646",
     ),
     ("selection", "the mouse selection", "reverse"),
+    // Fixed colours: a theme's own blue may well be purple.
+    (
+        "mode-normal",
+        "normal mode, in the bottom left corner",
+        "#61afef normal",
+    ),
+    (
+        "mode-insert",
+        "insert mode, while writing an annotation; unless set, the colour of highlight",
+        "#ffd628 normal",
+    ),
+    ("mode-visual", "visual mode", "#c6a0f6 normal"),
 ];
 
 fn tint(rgb: [u8; 3], light: u32, dark: u32, fallback: &'static str) -> Paint {
@@ -83,6 +102,9 @@ impl Default for Styles {
             added: tint([60, 200, 90], 32, 26, ";30;102"),
             removed: tint([230, 70, 70], 32, 26, ";30;101"),
             selection: exact(NAMES[7].2),
+            mode_normal: exact(NAMES[8].2),
+            mode_insert: exact(NAMES[9].2),
+            mode_visual: exact(NAMES[10].2),
         }
     }
 }
@@ -91,7 +113,9 @@ impl Styles {
     /// The defaults with `set` (name, value) in their place.
     pub fn new<'a>(set: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<Styles, String> {
         let mut st = Styles::default();
+        let mut insert_set = false;
         for (name, value) in set {
+            insert_set |= name == "mode-insert";
             let old = match name {
                 "highlight" => &mut st.highlight,
                 "band" => &mut st.band,
@@ -101,9 +125,18 @@ impl Styles {
                 "added" => &mut st.added,
                 "removed" => &mut st.removed,
                 "selection" => &mut st.selection,
+                "mode-normal" => &mut st.mode_normal,
+                "mode-insert" => &mut st.mode_insert,
+                "mode-visual" => &mut st.mode_visual,
                 _ => return Err(format!("no style {name:?}")),
             };
             *old = parse(value, *old).map_err(|e| format!("{name}: {e}"))?;
+        }
+        // Insert mode is for annotations: in their colour, unless set.
+        if !insert_set && let Some(rgb) = st.highlight.rgb() {
+            st.mode_insert = Paint::Exact(
+                anstyle::Style::new().fg_color(Some(Color::Rgb(RgbColor(rgb[0], rgb[1], rgb[2])))),
+            );
         }
         Ok(st)
     }
@@ -220,12 +253,69 @@ impl Paint {
                     }
                 }
                 if let Some(c) = st.get_fg_color() {
+                    // A colour of text over the terminal's own background,
+                    // darkened or lightened until it reads there.
+                    let c = match (c, bg, st.get_bg_color()) {
+                        (Color::Rgb(RgbColor(r, g, bl)), Some(bg), None) => {
+                            let [r, g, bl] = readable([r, g, bl], bg);
+                            Color::Rgb(RgbColor(r, g, bl))
+                        }
+                        _ => c,
+                    };
                     colour(b, c, false);
                 }
                 if let Some(c) = st.get_bg_color() {
                     colour(b, c, true);
                 }
             }
+        }
+    }
+}
+
+/// The contrast text needs to read at a glance, as WCAG asks of large text
+/// and of marks.
+const READABLE: f64 = 3.0;
+
+/// `fg`, mixed toward black over a light `bg` or toward white over a dark
+/// one, as little as gives it [`READABLE`] contrast; so its hue stays.
+pub fn readable(fg: [u8; 3], bg: [u8; 3]) -> [u8; 3] {
+    let to = if crate::raster::dark(bg) { 255.0 } else { 0.0 };
+    let lb = luminance(bg);
+    let mut out = fg;
+    for step in 0..=20 {
+        let t = step as f64 / 20.0;
+        out = fg.map(|c| (c as f64 + (to - c as f64) * t).round() as u8);
+        let lf = luminance(out);
+        if (lf.max(lb) + 0.05) / (lf.min(lb) + 0.05) >= READABLE {
+            break;
+        }
+    }
+    out
+}
+
+/// WCAG's relative luminance of an sRGB colour.
+fn luminance(c: [u8; 3]) -> f64 {
+    let lin = |v: u8| {
+        let v = v as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+}
+
+impl Paint {
+    /// The colour it is mostly: a tint's, or else its background's or its
+    /// text's, if given as `#rrggbb`.
+    fn rgb(&self) -> Option<[u8; 3]> {
+        match *self {
+            Paint::Tint { rgb, .. } => Some(rgb),
+            Paint::Exact(st) => match st.get_bg_color().or(st.get_fg_color())? {
+                Color::Rgb(RgbColor(r, g, b)) => Some([r, g, b]),
+                _ => None,
+            },
         }
     }
 }
@@ -276,6 +366,35 @@ mod tests {
         let mut b = Vec::new();
         p.sgr(&mut b, bg);
         String::from_utf8(b).unwrap()
+    }
+
+    #[test]
+    fn insert_mode_takes_the_annotations_colour() {
+        let gold = Styles::default().mode_insert;
+        assert_eq!(Styles::new([]).unwrap().mode_insert, gold);
+        let st = Styles::new([("highlight", "#3366ff")]).unwrap();
+        assert!(sgr(st.mode_insert, None).contains("38;2;51;102;255"));
+        let st = Styles::new([("highlight", "#3366ff"), ("mode-insert", "red")]).unwrap();
+        assert!(sgr(st.mode_insert, None).contains(";31"));
+    }
+
+    #[test]
+    fn text_colours_read_on_any_background() {
+        let blue = [0x61, 0xaf, 0xef];
+        // Unchanged where they read already: on a dark background.
+        assert_eq!(readable(blue, [0x1e, 0x1e, 0x2e]), blue);
+        // Deepened on white, and still blue.
+        let on_white = readable(blue, [255; 3]);
+        let lw = luminance([255; 3]);
+        assert!((lw + 0.05) / (luminance(on_white) + 0.05) >= READABLE);
+        assert!(on_white[2] > on_white[1] && on_white[1] > on_white[0]);
+        // Drawn so, unless the style gives its own background.
+        let st = Styles::default();
+        assert!(sgr(st.mode_normal, Some([255; 3])).contains(&format!(
+            "38;2;{};{};{}",
+            on_white[0], on_white[1], on_white[2]
+        )));
+        assert!(sgr(st.mode_normal, None).contains("38;2;97;175;239"));
     }
 
     #[test]
