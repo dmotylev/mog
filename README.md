@@ -109,7 +109,9 @@ some-command | mog
 | `ctrl-o` | Move the file to a Rex pane of its own (also in the list) |
 | `ctrl-l` | Redraw the screen |
 | `?` `F1` `alt-/` | Show the keys, by what they do, those in force where you are first; `/` there searches them. While writing an annotation, `F1` or `alt-/` |
-| `q` `ZZ` | Quit |
+| `q` | Quit; with annotations not sent yet, it asks first, and `q` again quits |
+| `ZZ` | Send the annotations, then quit, as vim writes and quits |
+| `ZQ` `ctrl-c` | Quit at once, dropping annotations not sent |
 
 Counts work as in vim: `5j`, `3ctrl-d`.
 
@@ -201,7 +203,7 @@ only if Rex does not use the combination itself.
 
 | Mode | Actions |
 | --- | --- |
-| `page` | `down` `up` `left` `right` `visual` `visual-line` `yank` `select-match` `word` `word-back` `word-end` `big-word` `big-word-back` `big-word-end` `line-start` `first-char` `line-end` `paragraph` `paragraph-back` `find` `find-back` `till` `till-back` `find-again` `find-again-back` `scroll-down` `scroll-up` `half-down` `half-up` `page-down` `page-up` `top` `bottom` `search` `next-match` `prev-match` `clear` `source` `centre` `reload` `redraw` `list-files` `prev-file` `next-file` `close-file` `pop-out` `annotate` `toggle-annotations` `send-annotations` `reviewed` `next-change` `prev-change` `toggle-changes` `flip-pictures` `mark-read` `help` `quit` |
+| `page` | `down` `up` `left` `right` `visual` `visual-line` `yank` `select-match` `word` `word-back` `word-end` `big-word` `big-word-back` `big-word-end` `line-start` `first-char` `line-end` `paragraph` `paragraph-back` `find` `find-back` `till` `till-back` `find-again` `find-again-back` `scroll-down` `scroll-up` `half-down` `half-up` `page-down` `page-up` `top` `bottom` `search` `next-match` `prev-match` `clear` `source` `centre` `reload` `redraw` `list-files` `prev-file` `next-file` `close-file` `pop-out` `annotate` `toggle-annotations` `send-annotations` `reviewed` `next-change` `prev-change` `toggle-changes` `flip-pictures` `mark-read` `help` `quit` `send-and-quit` `quit-now` |
 | `list` | `down` `up` `next` `prev` `top` `bottom` `show` `close-file` `pop-out` `back` |
 | `band` | `insert` `append` `insert-start` `append-end` `open-below` `open-above` `delete-char` `delete-char-back` `replace` `delete` `change` `delete-to-end` `change-to-end` `put` `put-before` `undo` `redo` |
 | `edit` | `save` `newline` `left` `right` `word-back` `word` `up` `down` `line-start` `line-end` `delete-back` `delete-forward` `delete-word-back` `delete-line-start` `delete-line-end` |
