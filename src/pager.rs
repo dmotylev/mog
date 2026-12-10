@@ -6045,11 +6045,21 @@ mod tests {
 
     #[test]
     fn a_match_near_the_edge_keeps_the_cursor() {
+        const PLAN: &str = "# Plan: faster sessions\n\n\
+            Logins are slow because every request reads the session from disk.\n\n\
+            ```mermaid\nflowchart LR\n  R[Request] --> S{Session in Postgres?}\n\
+            \x20 S -->|yes| OK[Serve the page]\n  S -->|no| L[Ask to log in]\n```\n\n\
+            ## Steps\n\n\
+            1. Move sessions to Postgres, in an unlogged table.\n\
+            2. Expire old sessions with a nightly job.\n\
+            3. Drop the in-memory store once nothing reads it.\n\n\
+            ## Risks\n\n\
+            - The nightly job may lag behind under load.\n";
         // At any height, a match near the bottom edge stays where the cursor
         // is, and the view moves instead.
         for rows in 10..40 {
             let mut p = pager(0, vec![]);
-            p.src = include_str!("../docs/demo/plan.md").into();
+            p.src = PLAN.into();
             (p.rows, p.cols) = (rows, 100);
             let mut b = Vec::new();
             p.relayout(&mut b);
