@@ -137,6 +137,11 @@ struct Cli {
     #[arg(long, value_name = "ID")]
     resume: Option<String>,
 
+    /// With --resume: only say whether this mog can take over that state,
+    /// and exit; a mog asks the new one before restarting as it
+    #[arg(long, hide = true, requires = "resume")]
+    check: bool,
+
     /// Size this pane once Rex has laid it out: WHERE,CELLS|PCT%,ANCHOR
     #[arg(long, hide = true)]
     fit: Option<String>,
@@ -157,13 +162,64 @@ pub enum Pane {
 fn main() -> ExitCode {
     // Before any thread starts, and so no program mog runs gets it.
     let token = resume::take_token();
-    match run(Cli::parse(), token) {
+    let cli = Cli::parse();
+    let resuming = cli.resume.clone().filter(|_| !cli.check);
+    match run(cli, token) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("mog: {e}");
+            // Rex closes the pane as soon as mog exits: so that the reason
+            // can be read, and the annotations are not lost unseen, say
+            // where the state is and wait.
+            if let Some(id) = resuming
+                && std::io::stdin().is_terminal()
+            {
+                if let Some(f) = resume::file_of(&id).filter(|f| f.exists()) {
+                    eprintln!(
+                        "mog: its files and unsent annotations are kept in {}",
+                        f.display()
+                    );
+                }
+                eprintln!("Press Enter to close.");
+                let _ = std::io::stdin().read_line(&mut String::new());
+            }
             ExitCode::FAILURE
         }
     }
+}
+
+/// The options saved with a state, without those this mog does not know,
+/// such as one a newer or older mog had: those are dropped, with what
+/// follows them up to the next option, their value. Gives the options kept
+/// and those dropped.
+fn known_args(args: &[String]) -> (Vec<String>, Vec<String>) {
+    use clap::CommandFactory;
+    let cmd = Cli::command();
+    let known = |a: &str| {
+        let name = a.split('=').next().unwrap_or(a);
+        if let Some(long) = name.strip_prefix("--") {
+            cmd.get_arguments().any(|x| x.get_long() == Some(long))
+        } else if let Some(short) = name.strip_prefix('-') {
+            let mut cs = short.chars();
+            cs.next()
+                .is_some_and(|c| cmd.get_arguments().any(|x| x.get_short() == Some(c)))
+        } else {
+            true
+        }
+    };
+    let (mut kept, mut dropped) = (Vec::new(), Vec::new());
+    let mut skipping = false;
+    for a in args {
+        if a.starts_with('-') {
+            skipping = !known(a);
+        }
+        if skipping {
+            dropped.push(a.clone());
+        } else {
+            kept.push(a.clone());
+        }
+    }
+    (kept, dropped)
 }
 
 /// The agent skill, also published from skills/mog for `gh skill install`.
@@ -177,9 +233,14 @@ fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
     // Resuming: the options and files the mog had when Rex closed it.
     let mut resumed = None;
     let mut claimed = None;
+    let mut dropped = Vec::new();
     if let Some(id) = cli.resume.clone() {
+        let check = cli.check;
         // One mog per ID: a second one would fight the first over its state.
-        claimed = resume::claim(&id)?;
+        // Only checking, it starts nothing, and the one asking holds it.
+        if !check {
+            claimed = resume::claim(&id)?;
+        }
         let mut st = resume::load(&id)?;
         let cur = st.files.get(st.cur).map(|f| f.path.clone());
         st.files.retain(|f| f.path.exists());
@@ -189,8 +250,14 @@ fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
         let Some(file) = st.files.get(st.cur).map(|f| f.path.clone()) else {
             return Err(format!("--resume {id}: its files are gone"));
         };
-        cli = Cli::try_parse_from(std::iter::once("mog".to_string()).chain(st.args.clone()))
+        let args;
+        (args, dropped) = known_args(&st.args);
+        cli = Cli::try_parse_from(std::iter::once("mog".to_string()).chain(args))
             .map_err(|e| format!("--resume {id}: {e}"))?;
+        if check {
+            println!("ok");
+            return Ok(());
+        }
         // Restarted outside Rex's protocol: no record to keep it for.
         if token.is_none() {
             resume::discard(&id);
@@ -336,6 +403,13 @@ fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
     if let Some(st) = &resumed {
         pager.resume_from(st);
     }
+    if !dropped.is_empty() {
+        pager.say(format!(
+            "resumed without options this mog does not know: {}",
+            dropped.join(" ")
+        ));
+    }
+    pager.program = program.clone();
     // Resumed without Rex's token: still hold the ID while running.
     let _claimed = claimed;
     if let (Some(spec), Ok(me)) = (cli.fit.clone(), std::env::var("REX_BLOCK")) {
@@ -911,6 +985,28 @@ fn fit_pane(spec: &str, block: &str) {
 #[cfg(test)]
 mod rex_tests {
     use super::*;
+
+    #[test]
+    fn resumed_options_this_mog_does_not_know_are_dropped() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (kept, dropped) = known_args(&args(&[
+            "--size",
+            "55",
+            "--gone",
+            "x",
+            "y",
+            "--theme=term",
+            "--gone-too=1",
+            "-c",
+            "f.toml",
+        ]));
+        assert_eq!(
+            kept,
+            args(&["--size", "55", "--theme=term", "-c", "f.toml"])
+        );
+        assert_eq!(dropped, args(&["--gone", "x", "y", "--gone-too=1"]));
+        assert!(Cli::try_parse_from(std::iter::once("mog".to_string()).chain(kept)).is_ok());
+    }
 
     #[test]
     fn list_lines() {

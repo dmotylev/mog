@@ -1,0 +1,1 @@
+{"files":[{"path":"/tmp/mog-test/plan.md","view":[3,1],"source":false,"notes":[{"quote":"Postgres","text":"Why not Redis?\nWe already run it.","block":4,"nth":0}],"from":"block:01a2609e-81fc-72d0-a6e1-cffe1e73d3ea","review":true},{"path":"/tmp/mog-test/notes.md","view":[0,0],"source":true,"notes":[],"from":null}],"cur":1,"args":["--size","55","--theme","term"]}
