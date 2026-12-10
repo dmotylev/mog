@@ -2902,6 +2902,9 @@ impl Pager {
                 self.top = i.saturating_sub(self.body() / 3);
                 self.clamp();
             }
+            // In view but in the margin, the view moves, as for any motion,
+            // so that the cursor is not moved off the match instead.
+            self.follow();
             return;
         }
         self.matched = None;
@@ -6037,6 +6040,40 @@ mod tests {
                 }));
                 assert!(r.is_ok(), "line {i} col {c}");
             }
+        }
+    }
+
+    #[test]
+    fn a_match_near_the_edge_keeps_the_cursor() {
+        const PLAN: &str = "# Plan: faster sessions\n\n\
+            Logins are slow because every request reads the session from disk.\n\n\
+            ```mermaid\nflowchart LR\n  R[Request] --> S{Session in Postgres?}\n\
+            \x20 S -->|yes| OK[Serve the page]\n  S -->|no| L[Ask to log in]\n```\n\n\
+            ## Steps\n\n\
+            1. Move sessions to Postgres, in an unlogged table.\n\
+            2. Expire old sessions with a nightly job.\n\
+            3. Drop the in-memory store once nothing reads it.\n\n\
+            ## Risks\n\n\
+            - The nightly job may lag behind under load.\n";
+        // At any height, a match near the bottom edge stays where the cursor
+        // is, and the view moves instead.
+        for rows in 10..40 {
+            let mut p = pager(0, vec![]);
+            p.src = PLAN.into();
+            (p.rows, p.cols) = (rows, 100);
+            let mut b = Vec::new();
+            p.relayout(&mut b);
+            p.message.clear();
+            let mut ks = vec!["/", "P", "o", "s", "t", "g", "r", "e", "s", ","];
+            ks.extend(["Enter", "a", "W", "h", "y", "?", "Esc", "Esc"]);
+            ks.extend(["/", "n", "i", "g", "h", "t", "l", "y", "Enter"]);
+            for k in ks {
+                p.key(press(k), &mut b);
+            }
+            // As a redraw does.
+            p.keep_in_view();
+            let line = p.doc.lines[p.caret.0].plain();
+            assert!(line.contains("nightly"), "{rows} rows: {line:?}");
         }
     }
 
