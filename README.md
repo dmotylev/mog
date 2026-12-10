@@ -18,7 +18,7 @@ and its line numbers, back into the agent's prompt.
 
 > *mog* (n.): a cat, especially one that does not have a pedigree.
 
-![mog showing sample.md in Rex, half in a dark theme and half in a light one: picture headings, a Mermaid diagram, styled text, a table and an image](docs/screenshot-20261207-1718.png)
+![mog showing sample.md in Rex, half in a dark theme and half in a light one: picture headings, a Mermaid diagram, styled text, an annotation, a change since last read, tables and pictures](docs/screenshot-20261210-1043.png)
 
 ## Status
 

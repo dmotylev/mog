@@ -2,7 +2,7 @@ name: CI
 
 # Runs on every pull request and push to main, so the check main requires
 # always reports. Docs and pictures need no build: for those the check
-# passes without one. The skill is compiled in (mog --skill), so it counts,
+# runs and passes without one. The skill is compiled in (mog --skill), so it counts,
 # and so do the workflows themselves.
 on:
   push:
@@ -52,21 +52,31 @@ jobs:
   check:
     name: ${{ matrix.os }}
     needs: changes
-    # Skipped counts as passed, for the check main requires.
-    if: needs.changes.outputs.code == 'true'
+    # Always runs, so the check main requires, ubuntu-latest, reports by
+    # its name: a job skipped as a whole reports as "matrix.os" and blocks
+    # the merge. Without code to build, it runs on Ubuntu alone and skips
+    # every step, which passes.
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: ${{ fromJSON(needs.changes.outputs.code == 'true' && '["macos-latest", "ubuntu-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
+    env:
+      BUILD: ${{ needs.changes.outputs.code }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: env.BUILD == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable, 2026-11-15
+      - if: env.BUILD == 'true'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable, 2026-11-15
         with:
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - if: env.BUILD == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: env.BUILD == 'true'
+        run: cargo fmt --check
+      - if: env.BUILD == 'true'
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - if: env.BUILD == 'true'
+        run: cargo test --locked
