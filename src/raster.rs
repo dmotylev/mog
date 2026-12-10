@@ -236,7 +236,7 @@ impl Heads {
 /// Device pixels per CSS pixel in rendered diagrams.
 pub const MERMAID_SCALE: f32 = 3.0;
 /// CSS pixels of a picture shown per terminal row.
-const CSS_PER_ROW: f64 = 22.0;
+pub const CSS_PER_ROW: f64 = 22.0;
 const MAX_PIXELS: f64 = 8000.0;
 
 /// The drawn size and cell box of a `sw` x `sh` image with `scale` pixels per

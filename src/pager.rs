@@ -322,10 +322,14 @@ impl Gfx {
         let (cw, ch, bg) = (self.cw, self.ch, self.bg);
         let (dw, dh, cols, rows) = fit(px.width(), px.height(), scale, w, cw, ch);
         let key = format!("{key}\n{w} {cw} {ch} {}", hex(bg));
+        let full = Arc::clone(&px);
         let im = self.image(key, move || {
             scaled(&px, dw, dh, (cols * cw) as u32, (rows * ch) as u32)
         });
-        let f = Frag::image(rows, cols, im, text);
+        let mut f = Frag::image(rows, cols, Rc::clone(&im), text);
+        if let Some(p) = f.images.first_mut() {
+            p.zoom = Some(Rc::new(crate::layout::Zoom { px: full, scale }));
+        }
         if self.centre { f.centred(cols, w) } else { f }
     }
 }
@@ -431,6 +435,7 @@ impl Hooks for Gfx {
             img: im,
             // Copying any part of a picture heading copies all of it.
             text: plan.lines.join(" "),
+            zoom: None,
         });
         Some(f)
     }
@@ -531,6 +536,8 @@ pub struct Pager {
     /// and after a key that does nothing, until the next key.
     hint: bool,
     help: bool,
+    /// A diagram or picture shown on its own, filling the pane.
+    viewer: Option<Viewer>,
     count: Option<usize>,
     /// The cursor: line and column on the page, as vim's in normal mode,
     /// and the column it keeps to going up and down.
@@ -682,6 +689,7 @@ impl Pager {
             quit_armed: false,
             hint: true,
             help: false,
+            viewer: None,
             count: None,
             caret: (0, 0),
             want: 0,
@@ -1939,6 +1947,9 @@ impl Pager {
         if self.help {
             return self.draw_help(b);
         }
+        if self.viewer.is_some() {
+            return self.draw_viewer(b);
+        }
         if let Some(sel) = self.list {
             return self.draw_list(b, sel);
         }
@@ -2355,6 +2366,13 @@ impl Pager {
             keys::help(&self.keys.band),
         ));
         groups.push(("Writing an annotation".into(), keys::help(&self.keys.edit)));
+        groups.push((
+            "In the picture viewer".into(),
+            keys::VIEWER
+                .iter()
+                .map(|(k, w)| (k.to_string(), *w))
+                .collect(),
+        ));
         groups.push((
             "Mouse".into(),
             keys::MOUSE
@@ -3091,6 +3109,10 @@ impl Pager {
 
     /// Handles a mouse report and reports whether to quit.
     fn mouse(&mut self, m: Mouse, b: &mut Vec<u8>) -> bool {
+        if self.viewer.is_some() {
+            self.viewer_mouse(m, b);
+            return false;
+        }
         if self.help {
             match m.button {
                 // The wheel scrolls the keys, three lines at a time.
@@ -3196,6 +3218,12 @@ impl Pager {
                 if self.picked().is_none() {
                     // A click; on a comment, it edits the comment, and
                     // anywhere it puts the cursor there.
+                    // On a diagram or picture, it shows it on its own.
+                    if let Some(p) = self.sel.and_then(|s| self.picture_at(s.0)) {
+                        self.sel = None;
+                        self.open_viewer(&p, Some((m.col, m.row)), b);
+                        return false;
+                    }
                     let line = self.sel.map(|s| s.0.0);
                     if let Some((at, _)) = self.sel {
                         self.go(at);
@@ -3335,6 +3363,10 @@ impl Pager {
     }
 
     fn handle_key(&mut self, k: KeyInput, b: &mut Vec<u8>) -> bool {
+        if self.viewer.is_some() {
+            self.viewer_key(k, b);
+            return false;
+        }
         if self.help {
             // Typing a search filters the keys as it goes.
             if self.help_typing {
@@ -3727,6 +3759,12 @@ impl Pager {
             Act::Redraw => self.clear(b),
             Act::Reload => self.reload(b),
             Act::Source => self.toggle_source(b),
+            Act::View => match self.picture_near() {
+                Some(p) => {
+                    self.open_viewer(&p, None, b);
+                }
+                None => self.message = "no diagram or picture to show".into(),
+            },
             Act::Centre => {
                 self.gfx.centre = !self.gfx.centre;
                 self.relayout(b);
@@ -5112,6 +5150,382 @@ fn tilde(dir: &Path) -> String {
     dir.display().to_string()
 }
 
+/// A diagram or picture shown on its own at its natural size, where its
+/// text is as large as the terminal's, panned when larger than the pane.
+struct Viewer {
+    zoom: Rc<crate::layout::Zoom>,
+    /// What `y` copies: a diagram's source, or a picture's alt text.
+    text: String,
+    /// At natural size, padded to whole cells, for the cell size it was
+    /// made for.
+    img: Rc<Img>,
+    cell: (usize, usize),
+    cols: usize,
+    rows: usize,
+    /// The pane cell of the picture's top left corner as shown: above or
+    /// left of the pane when the picture is larger than it.
+    at: (isize, isize),
+    /// Where a drag that pans was last.
+    drag: Option<(usize, usize)>,
+    /// Whether the button is down and the mouse has not moved: letting go
+    /// then is a click, which goes back to the page.
+    click: bool,
+}
+
+/// The most pixels a picture at natural size may have, so that a giant
+/// diagram does not send hundreds of megabytes to the terminal.
+const VIEWER_PIXELS: f64 = 16_000_000.0;
+
+impl Pager {
+    /// Shows `p` on its own, if it is a diagram or a picture, keeping the
+    /// spot at `anchor`, a pane cell, in place: where a click was. Without
+    /// one, the cursor if it is on the picture, or else the middle of what
+    /// shows of it.
+    fn open_viewer(&mut self, p: &Placed, anchor: Option<(usize, usize)>, b: &mut Vec<u8>) -> bool {
+        let Some(zoom) = p.zoom.clone() else {
+            return false;
+        };
+        let text = if p.text.is_empty() {
+            (p.line..p.line + p.rows)
+                .filter_map(|i| self.doc.lines.get(i))
+                .map(|l| l.plain().trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            p.text.clone()
+        };
+        let (img, cols, rows) = self.natural(&zoom);
+        let (vc, vr) = self.viewer_room();
+        // Where the picture is in the pane now.
+        let mut from = (p.col as isize, p.line as isize - self.top as isize);
+        let row = self.caret.0 as isize - self.top as isize;
+        let on = (p.line..p.line + p.rows).contains(&self.caret.0)
+            && (p.col..p.col + p.cols).contains(&self.caret.1)
+            && (0..vr as isize).contains(&row);
+        let mid = |start: isize, n: usize, room: usize| {
+            let (lo, hi) = (start.max(0), (start + n as isize).min(room as isize));
+            (lo < hi).then(|| ((lo + hi) / 2) as usize)
+        };
+        let anchor = match anchor {
+            Some(a) => a,
+            None if on => (self.caret.1, row as usize),
+            None => match (mid(from.0, p.cols, vc), mid(from.1, p.rows, vr)) {
+                (Some(x), Some(y)) => (x, y),
+                // Off the pane: from its middle.
+                _ => {
+                    let a = (vc / 2, vr / 2);
+                    from = (
+                        a.0 as isize - p.cols as isize / 2,
+                        a.1 as isize - p.rows as isize / 2,
+                    );
+                    a
+                }
+            },
+        };
+        self.viewer = Some(Viewer {
+            zoom,
+            text,
+            img,
+            cell: (self.gfx.cw, self.gfx.ch),
+            cols,
+            rows,
+            at: (0, 0),
+            drag: None,
+            click: false,
+        });
+        self.zoom_viewer(anchor, from, (p.cols, p.rows));
+        self.hover = None;
+        self.blank(b);
+        true
+    }
+
+    /// `zoom` at natural size, padded to whole cells: the image and its
+    /// size in cells.
+    fn natural(&mut self, zoom: &Rc<crate::layout::Zoom>) -> (Rc<Img>, usize, usize) {
+        let (cw, ch) = (self.gfx.cw.max(1), self.gfx.ch.max(1));
+        let (sw, sh) = (zoom.px.width(), zoom.px.height());
+        // As on the page, a CSS pixel row of text to a cell, but with no
+        // cap on height: only on the pixels in all.
+        let mut k = ch as f64 / crate::raster::CSS_PER_ROW / zoom.scale as f64;
+        let area = sw as f64 * sh as f64 * k * k;
+        if area > VIEWER_PIXELS {
+            k *= (VIEWER_PIXELS / area).sqrt();
+        }
+        let dw = ((sw as f64 * k) as u32).max(1);
+        let dh = ((sh as f64 * k) as u32).max(1);
+        let (cols, rows) = ((dw as usize).div_ceil(cw), (dh as usize).div_ceil(ch));
+        let px = Arc::clone(&zoom.px);
+        let key = format!("view {:p}\n{cw} {ch}", Rc::as_ptr(zoom));
+        let img = self.gfx.image(key, move || {
+            scaled(&px, dw, dh, (cols * cw) as u32, (rows * ch) as u32)
+        });
+        (img, cols, rows)
+    }
+
+    /// The nearest picture to the cursor that the viewer can show.
+    fn picture_near(&self) -> Option<Placed> {
+        let at = self.caret.0;
+        self.doc
+            .images
+            .iter()
+            .filter(|p| p.zoom.is_some())
+            .min_by_key(|p| {
+                if at < p.line {
+                    p.line - at
+                } else {
+                    at.saturating_sub(p.line + p.rows - 1)
+                }
+            })
+            .cloned()
+    }
+
+    /// The picture the viewer can show at `pos`, a page position.
+    fn picture_at(&self, pos: (usize, usize)) -> Option<Placed> {
+        self.doc
+            .images
+            .iter()
+            .find(|p| {
+                p.zoom.is_some()
+                    && (p.line..p.line + p.rows).contains(&pos.0)
+                    && (p.col..p.col + p.cols).contains(&pos.1)
+            })
+            .cloned()
+    }
+
+    /// The pane's room for the viewer: all but the bottom line.
+    fn viewer_room(&self) -> (usize, usize) {
+        (self.cols.max(1), self.rows.saturating_sub(1).max(1))
+    }
+
+    /// Places the picture so that the spot at `anchor`, a pane cell, stays
+    /// there: the spot it was when the picture was at `from` and `size`, in
+    /// cells.
+    fn zoom_viewer(&mut self, anchor: (usize, usize), from: (isize, isize), size: (usize, usize)) {
+        let Some(v) = &mut self.viewer else {
+            return;
+        };
+        let keep = |a: usize, from: isize, n: usize, to: usize| {
+            let f = ((a as f64 + 0.5 - from as f64) / n.max(1) as f64).clamp(0.0, 1.0);
+            (a as f64 + 0.5 - f * to as f64).round() as isize
+        };
+        v.at = (
+            keep(anchor.0, from.0, size.0, v.cols),
+            keep(anchor.1, from.1, size.1, v.rows),
+        );
+        self.clamp_viewer();
+    }
+
+    /// Goes back to the page.
+    fn close_viewer(&mut self, b: &mut Vec<u8>) {
+        self.viewer = None;
+        self.drawn_top = None;
+        self.blank(b);
+    }
+
+    /// Keeps the picture on the pane: all of it when it fits, and none of
+    /// the pane empty along a side where it does not.
+    fn clamp_viewer(&mut self) {
+        let room = self.viewer_room();
+        let Some(v) = &mut self.viewer else {
+            return;
+        };
+        let (c, r) = (v.cols, v.rows);
+        let bound = |at: isize, n: usize, room: usize| {
+            let end = room as isize - n as isize;
+            at.clamp(end.min(0), end.max(0))
+        };
+        v.at = (bound(v.at.0, c, room.0), bound(v.at.1, r, room.1));
+    }
+
+    /// Moves the picture by cells, along a side where it is larger than
+    /// the pane.
+    fn pan_viewer(&mut self, dx: isize, dy: isize) {
+        let room = self.viewer_room();
+        let Some(v) = &mut self.viewer else {
+            return;
+        };
+        let (c, r) = (v.cols, v.rows);
+        if c > room.0 {
+            v.at.0 = v.at.0.saturating_add(dx);
+        }
+        if r > room.1 {
+            v.at.1 = v.at.1.saturating_add(dy);
+        }
+        self.clamp_viewer();
+    }
+
+    /// Handles a key in the viewer.
+    fn viewer_key(&mut self, k: KeyInput, b: &mut Vec<u8>) {
+        let (vc, vr) = self.viewer_room();
+        let (vc, vr) = (vc as isize, vr as isize);
+        let ctrl = k.mods().contains(Mods::CTRL);
+        let sx = (vc / 8).max(1);
+        // How far the picture moves: right and down.
+        let (dx, dy) = match k.key() {
+            Key::Esc | Key::Char('q') => return self.close_viewer(b),
+            _ if self.keys.page.binds(Act::View, k) => return self.close_viewer(b),
+            Key::Char('y') => {
+                let text = self
+                    .viewer
+                    .as_ref()
+                    .map(|v| v.text.clone())
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    self.message = "nothing to copy".into();
+                } else {
+                    Self::clip(b, &text);
+                    self.message = "copied".into();
+                }
+                return;
+            }
+            Key::Char('h') | Key::Left => (sx, 0),
+            Key::Char('l') | Key::Right => (-sx, 0),
+            Key::Char('k') | Key::Up => (0, 2),
+            Key::Char('j') | Key::Down => (0, -2),
+            Key::Char('u') if ctrl => (0, vr / 2),
+            Key::Char('d') if ctrl => (0, -vr / 2),
+            Key::Char('b') if ctrl => (0, vr),
+            Key::PageUp => (0, vr),
+            Key::Char('f') if ctrl => (0, -vr),
+            Key::Char(' ') | Key::PageDown => (0, -vr),
+            Key::Char('g') | Key::Home => (isize::MAX, isize::MAX),
+            Key::Char('G') | Key::End => (0, isize::MIN),
+            Key::Char('0') | Key::Char('^') => (isize::MAX, 0),
+            Key::Char('$') => (isize::MIN, 0),
+            _ => return,
+        };
+        self.pan_viewer(dx, dy);
+    }
+
+    /// Handles the mouse in the viewer: the wheel and dragging pan; a click
+    /// goes back to the page.
+    fn viewer_mouse(&mut self, m: Mouse, b: &mut Vec<u8>) {
+        let Some(v) = &mut self.viewer else {
+            return;
+        };
+        match m.button {
+            64 => self.pan_viewer(0, 3),
+            65 => self.pan_viewer(0, -3),
+            66 => self.pan_viewer(6, 0),
+            67 => self.pan_viewer(-6, 0),
+            0 if !m.release => (v.drag, v.click) = (Some((m.col, m.row)), true),
+            32 => {
+                if let Some((c, r)) = v.drag
+                    && (c, r) != (m.col, m.row)
+                {
+                    v.drag = Some((m.col, m.row));
+                    v.click = false;
+                    self.pan_viewer(m.col as isize - c as isize, m.row as isize - r as isize);
+                }
+            }
+            _ if m.release => {
+                let click = v.click && v.drag.is_some();
+                (v.drag, v.click) = (None, false);
+                if click {
+                    self.close_viewer(b);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_viewer(&mut self, b: &mut Vec<u8>) {
+        // Made again if the cells changed size, as on a font change.
+        let cell = (self.gfx.cw, self.gfx.ch);
+        if let Some(v) = &self.viewer
+            && v.cell != cell
+        {
+            let zoom = Rc::clone(&v.zoom);
+            let (img, cols, rows) = self.natural(&zoom);
+            if let Some(v) = &mut self.viewer {
+                (v.img, v.cols, v.rows, v.cell) = (img, cols, rows, cell);
+            }
+        }
+        self.clamp_viewer();
+        let Some(v) = &self.viewer else {
+            return;
+        };
+        let (vc, vr) = self.viewer_room();
+        let (cw, ch) = cell;
+        let img = Rc::clone(&v.img);
+        // Upload before the synchronized frame, so it stays short.
+        if !img.sent.get() {
+            img.transmit(b);
+        }
+        // Line by line, not with ESC [2J: Rex drops pictures cleared with
+        // the screen, the page's and this one. Placing it again replaces it.
+        b.extend_from_slice(b"\x1b[?2026h\x1b[?25l\x1b[0m");
+        for y in 0..self.rows {
+            let _ = write!(b, "\x1b[{};1H\x1b[2K", y + 1);
+        }
+        let (ax, ay) = v.at;
+        let (left, top) = (ax.max(0) as usize, ay.max(0) as usize);
+        // The part on the pane, in whole cells.
+        let (x, y) = ((-ax).max(0) as usize, (-ay).max(0) as usize);
+        let c = (v.cols - x).min(vc - left);
+        let r = (v.rows - y).min(vr - top);
+        let place = format!(
+            "\x1b[{};{}H\x1b_Ga=p,q=2,C=1,i={},p=1,x={},y={},w={},h={},c={c},r={r}\x1b\\",
+            top + 1,
+            left + 1,
+            img.id,
+            x * cw,
+            y * ch,
+            c * cw,
+            r * ch,
+        );
+        b.extend_from_slice(place.as_bytes());
+        self.placed.insert(img.id);
+        // The bottom line: what the keys do, or a message; where the view
+        // is, across and down, as on the page.
+        let dim = Style {
+            dim: true,
+            ..Style::default()
+        };
+        let back = self
+            .keys
+            .page
+            .first(Act::View)
+            .map(|k| format!("click or {k}: back"));
+        let back = back.as_deref().unwrap_or("click: back");
+        let fits = v.cols <= vc && v.rows <= vr;
+        let text = if !self.message.is_empty() {
+            self.message.clone()
+        } else if fits {
+            format!("{back} · y copies")
+        } else {
+            format!("{back} · drag or hjkl: move · y copies")
+        };
+        let mut parts = Vec::new();
+        if let Some(g) = gauge(x, vc, v.cols) {
+            parts.push((format!("↔ {g}"), Mark::Gauge));
+        }
+        if let Some(g) = gauge(y, vr, v.rows) {
+            parts.push((format!("↕ {g}"), Mark::Gauge));
+        }
+        let right = self.boxes(parts);
+        let mut cs = cells(&text, &dim);
+        let room = self.cols;
+        while width(&cs) + width(&right) + 2 > room && !cs.is_empty() {
+            cs.pop();
+        }
+        let pad = room.saturating_sub(width(&cs) + width(&right));
+        cs.extend(cells(&" ".repeat(pad), &Style::default()));
+        cs.extend(right);
+        let _ = write!(b, "\x1b[{};1H\x1b[0m\x1b[K", self.rows);
+        self.write_line(
+            b,
+            &Line {
+                cells: cs,
+                ..Line::default()
+            },
+            room,
+        );
+        b.extend_from_slice(b"\x1b[?2026l");
+    }
+}
+
 /// Whether `program`, the mog a restart would run, can take over the state
 /// saved as `id`: it says so with `--resume ID --check`. One too old to
 /// know `--check` cannot be relied on to read it.
@@ -5559,6 +5973,7 @@ mod tests {
                 cols: 2,
                 img: img(7),
                 text: String::new(),
+                zoom: None,
             }],
         );
         // A row goes to the bottom line, which shows where the view is.
@@ -5584,6 +5999,130 @@ mod tests {
         );
     }
 
+    /// A picture the viewer can show, rendered 3000 x 1500 at 3x.
+    fn zoomable(line: usize, rows: usize, id: u32) -> Placed {
+        Placed {
+            line,
+            col: 0,
+            rows,
+            cols: 10,
+            img: img(id),
+            text: "graph LR\n  A --> B".into(),
+            zoom: Some(Rc::new(crate::layout::Zoom {
+                px: Arc::new(image::RgbaImage::new(3000, 1500)),
+                scale: 3.0,
+            })),
+        }
+    }
+
+    #[test]
+    fn viewer_pans_and_closes() {
+        let mut p = pager(20, vec![zoomable(2, 3, 7)]);
+        // The cursor on the diagram, halfway down and across it.
+        p.caret = (3, 5);
+        let mut b = Vec::new();
+        p.handle_key(press("Alt+z"), &mut b);
+        let v = p.viewer.as_ref().expect("alt-z opens the nearest picture");
+        // A 45-pixel cell holds a 22-pixel row of text: 3000 / 3 * 45 / 22.
+        assert_eq!((v.cols, v.rows), (103, 23));
+        assert_eq!(v.text, "graph LR\n  A --> B");
+        // The spot under the cursor stays there: 0.55 of the way across,
+        // 0.5 down.
+        assert_eq!(v.at, (-51, -8));
+        b.clear();
+        p.draw(&mut b);
+        let s = String::from_utf8_lossy(&b).into_owned();
+        assert!(
+            s.contains("\x1b[1;1H\x1b_Ga=p,q=2,C=1,i=")
+                && s.contains(",x=1020,y=360,w=600,h=180,c=30,r=4"),
+            "{s:?}"
+        );
+        assert!(!s.contains("\x1b[2J"), "Rex drops pictures with the screen");
+        for k in ["l", "j"] {
+            p.handle_key(press(k), &mut b);
+        }
+        assert_eq!(p.viewer.as_ref().unwrap().at, (-54, -10));
+        for k in ["$", "G"] {
+            p.handle_key(press(k), &mut b);
+        }
+        assert_eq!(
+            p.viewer.as_ref().unwrap().at,
+            (-73, -19),
+            "panning stops at the edges"
+        );
+        p.handle_key(press("g"), &mut b);
+        assert_eq!(p.viewer.as_ref().unwrap().at, (0, 0));
+        p.cols = 100;
+        b.clear();
+        p.draw(&mut b);
+        let s = String::from_utf8_lossy(&b).into_owned();
+        assert!(
+            s.contains("click or alt-z: back") || s.contains("click or opt-z: back"),
+            "{s:?}"
+        );
+        p.handle_key(press("z"), &mut b);
+        assert!(p.viewer.is_some(), "other keys do nothing");
+        p.handle_key(press("Alt+z"), &mut b);
+        assert!(p.viewer.is_none(), "alt-z again goes back to the page");
+        p.handle_key(press("Alt+z"), &mut b);
+        p.handle_key(press("Esc"), &mut b);
+        assert!(p.viewer.is_none(), "and so does Esc");
+    }
+
+    #[test]
+    fn viewer_finds_pictures() {
+        let mut p = pager(40, vec![zoomable(2, 3, 7), zoomable(20, 3, 8)]);
+        let mut plain = zoomable(30, 3, 9);
+        plain.zoom = None;
+        p.doc.images.push(plain);
+        let near = |p: &Pager| p.picture_near().map(|p| p.line);
+        assert_eq!(near(&p), Some(2));
+        p.caret = (15, 0);
+        assert_eq!(near(&p), Some(20));
+        p.caret = (35, 0);
+        assert_eq!(near(&p), Some(20), "a heading picture has no zoom");
+        assert_eq!(p.picture_at((21, 4)).map(|p| p.line), Some(20));
+        assert!(p.picture_at((21, 10)).is_none(), "beside it");
+        assert!(p.picture_at((31, 0)).is_none());
+        p.doc.images.clear();
+        let mut b = Vec::new();
+        p.handle_key(press("Alt+z"), &mut b);
+        assert!(p.viewer.is_none());
+        assert_eq!(p.message, "no diagram or picture to show");
+    }
+
+    #[test]
+    fn a_click_on_a_picture_shows_it() {
+        let mut p = pager(20, vec![zoomable(2, 3, 7)]);
+        let m = |button, col, row, release| Mouse {
+            button,
+            col,
+            row,
+            release,
+        };
+        let mut b = Vec::new();
+        p.mouse(m(0, 2, 0, false), &mut b);
+        p.mouse(m(0, 2, 0, true), &mut b);
+        assert!(p.viewer.is_none(), "a click on text moves the cursor");
+        p.mouse(m(0, 2, 3, false), &mut b);
+        p.mouse(m(0, 2, 3, true), &mut b);
+        // The spot clicked stays under the mouse: a quarter of the way
+        // across, half way down.
+        assert_eq!(p.viewer.as_ref().map(|v| v.at), Some((-23, -8)));
+        // The wheel pans; a drag moves the picture with the mouse.
+        p.mouse(m(65, 2, 1, false), &mut b);
+        assert_eq!(p.viewer.as_ref().unwrap().at, (-23, -11));
+        p.mouse(m(0, 10, 2, false), &mut b);
+        p.mouse(m(32, 4, 1, false), &mut b);
+        p.mouse(m(0, 4, 1, true), &mut b);
+        let v = p.viewer.as_ref().unwrap();
+        assert_eq!((v.at, v.drag), ((-29, -12), None), "a drag is not a click");
+        // A click goes back to the page.
+        p.mouse(m(0, 5, 2, false), &mut b);
+        p.mouse(m(0, 5, 2, true), &mut b);
+        assert!(p.viewer.is_none(), "a click goes back");
+    }
+
     #[test]
     fn mouse_selection_copies() {
         let line = |t: &str| Line {
@@ -5599,6 +6138,7 @@ mod tests {
             cols: 4,
             img: img(9),
             text: "graph LR\n  A --> B".into(),
+            zoom: None,
         });
         let m = |button, col, row, release| Mouse {
             button,
