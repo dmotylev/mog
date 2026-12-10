@@ -155,6 +155,16 @@ pub struct Placed {
     /// What copying the picture gives, such as a diagram's source; empty
     /// when the text under it is enough.
     pub text: String,
+    /// What it was drawn from, at full size, for the viewer: diagrams and
+    /// images, not headings.
+    pub zoom: Option<Rc<Zoom>>,
+}
+
+/// A picture as rendered, before it was sized down to fit the page.
+pub struct Zoom {
+    pub px: std::sync::Arc<image::RgbaImage>,
+    /// Device pixels per CSS pixel in `px`.
+    pub scale: f32,
 }
 
 /// Where a table's cells are, so a selection can follow them.
@@ -238,6 +248,7 @@ impl Frag {
                     .map(clean)
                     .collect::<Vec<_>>()
                     .join("\n"),
+                zoom: None,
             }],
         }
     }

@@ -42,6 +42,7 @@ pub enum Act {
     Yank,
     SelectMatch,
     Source,
+    View,
     Centre,
     Reload,
     Redraw,
@@ -166,6 +167,11 @@ pub const PAGE: Table = &[
         &["s"],
         Act::Source,
         "switch between the page and its Markdown source",
+    ),
+    (
+        &["Alt+z"],
+        Act::View,
+        "show the diagram or picture nearest the cursor on its own, at full size",
     ),
     (
         &["Alt+c"],
@@ -337,6 +343,19 @@ pub const MOUSE: &[(&str, &str)] = &[
     ("2 clicks", "copy a table cell, or a header's column"),
     ("3 clicks", "copy a table row"),
     ("click an annotation", "edit it; saving it empty deletes it"),
+    (
+        "click a diagram",
+        "show it, or a picture, on its own at full size",
+    ),
+];
+
+/// The picture viewer's keys, for the help screen.
+pub const VIEWER: &[(&str, &str)] = &[
+    ("hjkl, arrows, wheel, drag", "move around the picture"),
+    ("Ctrl+d Ctrl+u, Space", "move by half a screen, or a screen"),
+    ("g G 0 $", "go to the top, bottom, left or right edge"),
+    ("y", "copy a diagram's source, or a picture's alt text"),
+    ("click, Alt+z, Esc, q", "go back to the page"),
 ];
 
 /// Action names for the config file.
@@ -375,6 +394,7 @@ const NAMES: &[(&str, Act)] = &[
     ("prev-match", Act::Prev),
     ("clear", Act::Escape),
     ("source", Act::Source),
+    ("view", Act::View),
     ("centre", Act::Centre),
     ("reload", Act::Reload),
     ("redraw", Act::Redraw),
@@ -465,6 +485,16 @@ pub struct Mode {
 }
 
 impl Mode {
+    /// Whether `k` alone is bound to `act`.
+    pub fn binds(&self, act: Act, k: KeyInput) -> bool {
+        self.rows.iter().any(|r| {
+            r.1 == act
+                && r.0
+                    .iter()
+                    .any(|s| s.parse::<KeyInput>().is_ok_and(|b| b == k))
+        })
+    }
+
     /// How the first key bound to `act` is shown, if any is.
     pub fn first(&self, act: Act) -> Option<String> {
         self.rows
@@ -664,7 +694,7 @@ pub fn section(act: Act) -> usize {
         | FindBack | TillFwd | TillBack | FindAgain | FindAgainBack | ScrollDown | ScrollUp
         | HalfDown | HalfUp | PageDown | PageUp | Top | Bottom => 0,
         Find | Next | Prev | Escape | Visual | VisualLine | Yank | SelectMatch => 1,
-        Source | Centre => 2,
+        Source | View | Centre => 2,
         List | PrevFile | NextFile | Close | Pop => 3,
         NextChange | PrevChange | Changes | Flip | MarkRead => 4,
         Annotate | Notes | Send | Reviewed => 5,

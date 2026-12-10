@@ -100,6 +100,7 @@ some-command | mog
 | Mouse wheel | Scroll three lines |
 | `Esc` | Clear the search highlight and the selection |
 | Click | Put the cursor there |
+| Click a diagram or picture, or `alt-z` | Show it on its own, at full size, the spot clicked staying under the mouse: `hjkl`, the wheel or a drag move around it, `y` copies its source, and a click or `alt-z` again goes back |
 | `s` | Switch between the page and its Markdown source |
 | `alt-c` | Centre pictures, diagrams and tables, or align them left |
 | `r` | Reload the file (also automatic when it changes) |
@@ -203,7 +204,7 @@ only if Rex does not use the combination itself.
 
 | Mode | Actions |
 | --- | --- |
-| `page` | `down` `up` `left` `right` `visual` `visual-line` `yank` `select-match` `word` `word-back` `word-end` `big-word` `big-word-back` `big-word-end` `line-start` `first-char` `line-end` `paragraph` `paragraph-back` `find` `find-back` `till` `till-back` `find-again` `find-again-back` `scroll-down` `scroll-up` `half-down` `half-up` `page-down` `page-up` `top` `bottom` `search` `next-match` `prev-match` `clear` `source` `centre` `reload` `redraw` `list-files` `prev-file` `next-file` `close-file` `pop-out` `annotate` `toggle-annotations` `send-annotations` `reviewed` `next-change` `prev-change` `toggle-changes` `flip-pictures` `mark-read` `help` `quit` `send-and-quit` `quit-now` |
+| `page` | `down` `up` `left` `right` `visual` `visual-line` `yank` `select-match` `word` `word-back` `word-end` `big-word` `big-word-back` `big-word-end` `line-start` `first-char` `line-end` `paragraph` `paragraph-back` `find` `find-back` `till` `till-back` `find-again` `find-again-back` `scroll-down` `scroll-up` `half-down` `half-up` `page-down` `page-up` `top` `bottom` `search` `next-match` `prev-match` `clear` `source` `view` `centre` `reload` `redraw` `list-files` `prev-file` `next-file` `close-file` `pop-out` `annotate` `toggle-annotations` `send-annotations` `reviewed` `next-change` `prev-change` `toggle-changes` `flip-pictures` `mark-read` `help` `quit` `send-and-quit` `quit-now` |
 | `list` | `down` `up` `next` `prev` `top` `bottom` `show` `close-file` `pop-out` `back` |
 | `band` | `insert` `append` `insert-start` `append-end` `open-below` `open-above` `delete-char` `delete-char-back` `replace` `delete` `change` `delete-to-end` `change-to-end` `put` `put-before` `undo` `redo` |
 | `edit` | `save` `newline` `left` `right` `word-back` `word` `up` `down` `line-start` `line-end` `delete-back` `delete-forward` `delete-word-back` `delete-line-start` `delete-line-end` |
@@ -415,6 +416,10 @@ an image's alt text. Search finds it, and selecting across a picture copies
 it; a diagram copies as its full source. mog makes its own selection, so hold
 your terminal's modifier key, usually `⌥` on macOS or `Shift`, while dragging
 to get the terminal's selection instead.
+
+A diagram too big for the page is drawn smaller there, but rendered once at
+three times the size: a click, or `alt-z` for the one nearest the cursor,
+shows it filling the pane with its text as large as the terminal's.
 Text uses the whole width, with no margins, so copied lines have no added indent.
 Pictures have transparent backgrounds, so they sit on the terminal's own
 background, including a translucent one such as Rex's Glass style; the text
