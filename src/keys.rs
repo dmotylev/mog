@@ -52,6 +52,8 @@ pub enum Act {
     Pop,
     Help,
     Quit,
+    SendQuit,
+    QuitNow,
     Annotate,
     Notes,
     Send,
@@ -219,7 +221,21 @@ pub const PAGE: Table = &[
         "paste all annotations, of every file, into the agent's pane",
     ),
     (&["?", "F1", "Alt+/"], Act::Help, "show this help"),
-    (&["q", "Z Z", "Ctrl+c"], Act::Quit, "quit"),
+    (
+        &["q"],
+        Act::Quit,
+        "quit; with annotations not sent yet, asks first, and q again quits",
+    ),
+    (
+        &["Z Z"],
+        Act::SendQuit,
+        "send the annotations, then quit, as vim's write and quit",
+    ),
+    (
+        &["Z Q", "Ctrl+c"],
+        Act::QuitNow,
+        "quit at once, dropping annotations not sent, as vim's quit without writing",
+    ),
 ];
 
 pub const LIST: Table = &[
@@ -369,6 +385,8 @@ const NAMES: &[(&str, Act)] = &[
     ("pop-out", Act::Pop),
     ("help", Act::Help),
     ("quit", Act::Quit),
+    ("send-and-quit", Act::SendQuit),
+    ("quit-now", Act::QuitNow),
     ("next-change", Act::NextChange),
     ("prev-change", Act::PrevChange),
     ("toggle-changes", Act::Changes),

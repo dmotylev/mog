@@ -522,6 +522,11 @@ pub struct Pager {
     message: String,
     /// The mog a restart runs: asked first whether it can take over.
     pub program: String,
+    /// Whether `q` was just pressed with annotations not sent: once more
+    /// quits. Taken by the next key.
+    quit_asked: bool,
+    /// `quit_asked` as it was before this key.
+    quit_armed: bool,
     /// Whether the bottom line says how to see the keys: at the start,
     /// and after a key that does nothing, until the next key.
     hint: bool,
@@ -673,6 +678,8 @@ impl Pager {
             tinted: false,
             message: String::new(),
             program: String::new(),
+            quit_asked: false,
+            quit_armed: false,
             hint: true,
             help: false,
             count: None,
@@ -3300,6 +3307,7 @@ impl Pager {
     /// Handles a key press and reports whether to quit.
     fn key(&mut self, k: KeyInput, b: &mut Vec<u8>) -> bool {
         self.hint = false;
+        self.quit_armed = std::mem::take(&mut self.quit_asked);
         let had_op = self.op.is_some();
         let quit = self.handle_key(k, b);
         self.onto_band_text();
@@ -3569,7 +3577,29 @@ impl Pager {
         let page = self.body().saturating_sub(2).max(1) as isize;
         let half = (self.body() / 2).max(1) as isize;
         match act {
-            Act::Quit => return true,
+            // Annotations not sent are the only work mog can lose: q asks
+            // first, ZZ sends them, as vim writes, and ZQ drops them.
+            Act::Quit => {
+                let n = self.all_notes();
+                if n == 0 || self.quit_armed {
+                    return true;
+                }
+                self.quit_asked = true;
+                self.message = format!(
+                    "{n} unsent annotation{}: {} sends and quits, {} quits anyway",
+                    if n == 1 { "" } else { "s" },
+                    self.key_for(Act::SendQuit),
+                    self.key_for(Act::Quit),
+                );
+            }
+            Act::SendQuit => {
+                if self.all_notes() > 0 {
+                    self.send_notes(None);
+                }
+                // Not if they could not go: the message says why.
+                return self.all_notes() == 0;
+            }
+            Act::QuitNow => return true,
             Act::Down => self.move_lines(n),
             Act::Up => self.move_lines(-n),
             Act::ScrollDown => self.scroll(n),
@@ -6152,6 +6182,37 @@ mod tests {
         );
         assert!(can_take_over(&dir.join("gone").to_string_lossy(), "id").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quitting_does_not_lose_annotations_by_accident() {
+        let mut p = pager(0, vec![]);
+        p.src = "Ship the parser first.\n".into();
+        (p.rows, p.cols) = (20, 60);
+        let mut b = Vec::new();
+        p.relayout(&mut b);
+        // Nothing to lose: each quits at once.
+        for keys in [&["q"][..], &["Z", "Z"], &["Z", "Q"], &["Ctrl+c"]] {
+            let quit = keys.iter().map(|k| p.key(press(k), &mut b)).last();
+            assert_eq!(quit, Some(true), "{keys:?}");
+        }
+        p.go((0, 9));
+        for k in ["a", "W", "h", "y", "?", "Esc", "Esc"] {
+            p.key(press(k), &mut b);
+        }
+        assert_eq!(p.all_notes(), 1);
+        // q asks first; another key in between, and it asks again.
+        assert!(!p.key(press("q"), &mut b));
+        assert!(p.message.contains("1 unsent annotation"), "{}", p.message);
+        assert!(!p.key(press("j"), &mut b) && !p.key(press("q"), &mut b));
+        assert!(p.key(press("q"), &mut b), "q twice quits");
+        // ZZ sends first, and stays if they cannot go: not opened by an agent.
+        assert!(p.from.is_none());
+        assert!(!p.key(press("Z"), &mut b) && !p.key(press("Z"), &mut b));
+        assert!(p.message.contains("nowhere to send") && p.all_notes() == 1);
+        // ZQ and ctrl-c quit at once.
+        assert!(!p.key(press("Z"), &mut b) && p.key(press("Q"), &mut b));
+        assert!(p.key(press("Ctrl+c"), &mut b));
     }
 
     #[test]
