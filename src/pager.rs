@@ -520,6 +520,8 @@ pub struct Pager {
     /// Whether selection tints are placed over pictures.
     tinted: bool,
     message: String,
+    /// The mog a restart runs: asked first whether it can take over.
+    pub program: String,
     /// Whether the bottom line says how to see the keys: at the start,
     /// and after a key that does nothing, until the next key.
     hint: bool,
@@ -670,6 +672,7 @@ impl Pager {
             source: false,
             tinted: false,
             message: String::new(),
+            program: String::new(),
             hint: true,
             help: false,
             count: None,
@@ -4859,10 +4862,23 @@ impl Pager {
             .resume
             .get_or_insert_with(|| crate::resume::Resume::new(String::new(), None, None));
         r.save(&st);
-        self.restarting = Some(r.id.clone());
+        let id = r.id.clone();
+        // The new mog may not read what this one saves, if its format
+        // changed in a way it cannot convert, or if it is older: ask it
+        // first, and keep running if not, losing nothing.
+        if let Err(why) = can_take_over(&self.program, &id) {
+            self.message = format!("not restarted: {why}; quit and open it again when you like");
+            return Some(why);
+        }
+        self.restarting = Some(id);
         // Not quit by the user: Rex's record stays, for the new mog.
         self.signalled = true;
         None
+    }
+
+    /// Shows `msg` in the bottom line until the next key.
+    pub fn say(&mut self, msg: String) {
+        self.message = msg;
     }
 
     /// Saves the state for resuming, if it changed.
@@ -5064,6 +5080,32 @@ fn tilde(dir: &Path) -> String {
         return Path::new("~").join(rest).display().to_string();
     }
     dir.display().to_string()
+}
+
+/// Whether `program`, the mog a restart would run, can take over the state
+/// saved as `id`: it says so with `--resume ID --check`. One too old to
+/// know `--check` cannot be relied on to read it.
+fn can_take_over(program: &str, id: &str) -> Result<(), String> {
+    if program.is_empty() {
+        return Ok(());
+    }
+    let out = std::process::Command::new(program)
+        .args(["--resume", id, "--check"])
+        .env_remove("OSC7577_TOKEN")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("{program}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    if err.contains("--check") {
+        return Err("the mog installed is older than this one".into());
+    }
+    let why = err.lines().next().unwrap_or("").trim();
+    let why = why.strip_prefix("mog: ").unwrap_or(why);
+    let why = why.split_once(": ").map_or(why, |(_, w)| w);
+    Err(format!("the mog installed cannot take over: {why}"))
 }
 
 /// Appends to the file named by MOG_LOG, for finding out what a terminal says.
@@ -6075,6 +6117,41 @@ mod tests {
             let line = p.doc.lines[p.caret.0].plain();
             assert!(line.contains("nightly"), "{rows} rows: {line:?}");
         }
+    }
+
+    #[test]
+    fn a_restart_asks_the_new_mog_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mog-test-take-over-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Stand-ins for the mog installed, answering --resume ID --check.
+        let mog = |name: &str, body: &str| {
+            let f = dir.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            f.to_string_lossy().into_owned()
+        };
+        let same = mog("same", "echo ok");
+        assert_eq!(can_take_over(&same, "id"), Ok(()));
+        let newer_format = mog(
+            "older",
+            "echo 'mog: --resume id: saved by a newer mog (format 2)' >&2; exit 1",
+        );
+        let why = can_take_over(&newer_format, "id").unwrap_err();
+        assert_eq!(
+            why,
+            "the mog installed cannot take over: saved by a newer mog (format 2)"
+        );
+        let before_check = mog(
+            "ancient",
+            "echo \"error: unexpected argument '--check' found\" >&2; exit 2",
+        );
+        assert_eq!(
+            can_take_over(&before_check, "id").unwrap_err(),
+            "the mog installed is older than this one"
+        );
+        assert!(can_take_over(&dir.join("gone").to_string_lossy(), "id").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

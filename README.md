@@ -60,7 +60,9 @@ cargo install --git https://github.com/dmotylev/mog
 
 After an upgrade, `mog --restart` starts every running mog again as the new
 version, in place, with its files, views and unsent annotations. Mogs from
-before 0.8 do not know it: quit and open those again.
+before 0.8 do not know it: quit and open those again. From 0.10.2, a mog
+first asks the new one whether it can take over; if it cannot, the mog
+keeps running and says so, and nothing is lost.
 
 A running mog notices a new mog installed and says so. With
 `restart-on-upgrade = true` in the settings, it starts again as it by

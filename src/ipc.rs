@@ -16,6 +16,13 @@ use serde::{Deserialize, Serialize};
 use crate::pager::Msg;
 
 /// A file for a running mog to show.
+/// The version of the requests mogs send each other, as `v` in each; none
+/// is version 1. Fields are only added, with defaults, so an older mog
+/// takes a newer request as far as it understands it. A request of a newer
+/// version, or one it cannot read, gets `unsupported` and why, so the
+/// sender can say so instead of waiting.
+pub const PROTOCOL: u64 = 1;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Open {
     /// Absolute path.
@@ -94,8 +101,12 @@ pub fn listen(block: &str, tx: Sender<Msg>) -> std::io::Result<Listening> {
             if BufReader::new(&conn).read_line(&mut line).is_err() {
                 continue;
             }
-            let Ok(req) = serde_json::from_str::<Open>(&line) else {
-                continue;
+            let req = match read_request(&line) {
+                Ok(req) => req,
+                Err(why) => {
+                    let _ = (&conn).write_all(format!("unsupported: {why}\n").as_bytes());
+                    continue;
+                }
             };
             // A close or a list waits for the pager, which knows its files.
             let (done, answer) = std::sync::mpsc::channel();
@@ -117,6 +128,25 @@ pub fn listen(block: &str, tx: Sender<Msg>) -> std::io::Result<Listening> {
 }
 
 /// The private directory of the sockets, made if need be.
+/// A request of any version up to this mog's.
+fn read_request(line: &str) -> Result<Open, String> {
+    let mut v: serde_json::Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+    let version = v.get("v").map_or(Some(1), serde_json::Value::as_u64);
+    match version {
+        Some(n) if n <= PROTOCOL => {}
+        _ => {
+            return Err(format!(
+                "a request from a newer mog; this one, {}, is older: restart it",
+                env!("CARGO_PKG_VERSION")
+            ));
+        }
+    }
+    if let Some(o) = v.as_object_mut() {
+        o.remove("v");
+    }
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
 fn own_dir() -> std::io::Result<PathBuf> {
     let d = dir();
     std::fs::DirBuilder::new()
@@ -154,7 +184,12 @@ fn control_at(path: PathBuf, tx: Sender<Msg>) -> std::io::Result<Listening> {
             let Ok(conn) = conn else { continue };
             let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
             let mut line = String::new();
-            if BufReader::new(&conn).read_line(&mut line).is_err() || line.trim() != "restart" {
+            if BufReader::new(&conn).read_line(&mut line).is_err() {
+                continue;
+            }
+            if line.trim() != "restart" {
+                let why = "a request from a newer mog; restart this one";
+                let _ = (&conn).write_all(format!("unsupported: {why}\n").as_bytes());
                 continue;
             }
             let (done, answer) = std::sync::mpsc::channel();
@@ -227,7 +262,9 @@ fn ask(path: &Path, req: &Open) -> Option<String> {
     let mut conn = UnixStream::connect(path).ok()?;
     let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
-    let mut msg = serde_json::to_string(req).ok()?;
+    let mut v = serde_json::to_value(req).ok()?;
+    v.as_object_mut()?.insert("v".into(), PROTOCOL.into());
+    let mut msg = serde_json::to_string(&v).ok()?;
     msg.push('\n');
     conn.write_all(msg.as_bytes()).ok()?;
     let mut reply = String::new();
@@ -238,6 +275,23 @@ fn ask(path: &Path, req: &Open) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_say_their_version() {
+        let line = r#"{"path":"/p","name":"p","delete":false}"#;
+        assert_eq!(read_request(line).unwrap().name, "p", "none is version 1");
+        let v1 = r#"{"v":1,"path":"/p","name":"p","delete":false,"later":true}"#;
+        assert!(
+            read_request(v1).is_ok(),
+            "fields it does not know are ignored"
+        );
+        let newer = format!(
+            r#"{{"v":{},"path":"/p","name":"p","delete":false}}"#,
+            PROTOCOL + 1
+        );
+        assert!(read_request(&newer).unwrap_err().contains("newer mog"));
+        assert!(read_request("restart please").is_err());
+    }
 
     #[test]
     fn restart_asks_every_mog_and_clears_the_gone() {

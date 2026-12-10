@@ -70,6 +70,15 @@ impl From<&Saved> for Note {
     }
 }
 
+/// The state file's format, saved in it as `format`; a file without one is
+/// format 1. The rule that keeps upgrades safe: a mog reads every format up
+/// to its own, converting older ones in `load`, so a newer mog always takes
+/// over from an older one, even when Rex resumes it after an upgrade made
+/// while Rex was down. Only a file from a newer mog is refused. Change the
+/// format only with a conversion, and keep a sample of each in
+/// tests/resume, which the tests load.
+pub const FORMAT: u64 = 1;
+
 /// What a mog in a pane needs to come back as it was.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
@@ -190,7 +199,7 @@ impl Resume {
         };
         if st.files.is_empty() {
             let _ = std::fs::remove_file(&file);
-        } else if let Ok(json) = serde_json::to_string(st) {
+        } else if let Ok(json) = to_json(st) {
             crate::changes::write_private_file(&file, &json);
         }
         self.saved = Some(st.clone());
@@ -218,7 +227,42 @@ pub fn load(id: &str) -> Result<State, String> {
     if let Ok(f) = std::fs::File::options().append(true).open(&file) {
         let _ = f.set_modified(SystemTime::now());
     }
-    serde_json::from_str(&json).map_err(|e| format!("--resume {id}: {e}"))
+    from_json(&json).map_err(|e| format!("--resume {id}: {e}"))
+}
+
+/// `st` as saved, with its format.
+fn to_json(st: &State) -> serde_json::Result<String> {
+    let mut v = serde_json::to_value(st)?;
+    if let Some(o) = v.as_object_mut() {
+        o.insert("format".into(), FORMAT.into());
+    }
+    serde_json::to_string(&v)
+}
+
+/// A saved state of any format up to this mog's, converted to this one.
+pub fn from_json(json: &str) -> Result<State, String> {
+    let mut v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let format = v.get("format").map_or(Some(1), serde_json::Value::as_u64);
+    match format {
+        Some(f) if f > FORMAT => {
+            return Err(format!(
+                "saved by a newer mog (format {f}; this one, {}, reads up to {FORMAT})",
+                env!("CARGO_PKG_VERSION")
+            ));
+        }
+        Some(_) => {}
+        None => return Err("its format is not a number".into()),
+    }
+    if let Some(o) = v.as_object_mut() {
+        o.remove("format");
+    }
+    // Conversions from older formats go here, oldest first.
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
+/// Where the state of mog `id` is kept, to say where after a failure.
+pub fn file_of(id: &str) -> Option<PathBuf> {
+    state_file(id)
 }
 
 /// Where states are kept: ~/.local/state/mog/resume, or under
@@ -320,6 +364,35 @@ fn b64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_older_format_still_loads() {
+        // As 0.10 saved it, before formats had a number. Each format gets a
+        // sample here; a mog that cannot load one fails this test.
+        let st = from_json(include_str!("../tests/resume/format-1.json")).unwrap();
+        assert_eq!((st.files.len(), st.cur), (2, 1));
+        let f = &st.files[0];
+        assert_eq!(f.path, PathBuf::from("/tmp/mog-test/plan.md"));
+        assert_eq!((f.view, f.review), ((3, 1), true));
+        assert_eq!(f.notes[0].text, "Why not Redis?\nWe already run it.");
+        assert!(st.files[1].source && st.files[1].from.is_none());
+        assert_eq!(st.args, ["--size", "55", "--theme", "term"]);
+        // What this mog saves says its format, and loads again.
+        let json = to_json(&st).unwrap();
+        assert!(json.contains(&format!("\"format\":{FORMAT}")));
+        assert_eq!(from_json(&json).unwrap(), st);
+    }
+
+    #[test]
+    fn a_newer_format_is_refused_plainly() {
+        let newer = format!(
+            "{{\"format\":{},\"files\":[],\"cur\":0,\"args\":[]}}",
+            FORMAT + 1
+        );
+        let err = from_json(&newer).unwrap_err();
+        assert!(err.contains("saved by a newer mog"), "{err}");
+        assert!(from_json("{\"format\":\"two\"}").is_err());
+    }
 
     #[test]
     fn base64_as_the_protocol_has_it() {
