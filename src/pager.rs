@@ -3756,7 +3756,10 @@ impl Pager {
                     }
                 }
             }
-            Act::Redraw => self.clear(b),
+            Act::Redraw => {
+                self.reload(b);
+                self.clear(b);
+            }
             Act::Reload => self.reload(b),
             Act::Source => self.toggle_source(b),
             Act::View => match self.picture_near() {
