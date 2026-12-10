@@ -178,8 +178,13 @@ pub const PAGE: Table = &[
         Act::Centre,
         "centre pictures and tables, or align them left",
     ),
-    (&["r"], Act::Reload, "reload the file"),
-    (&["Ctrl+l"], Act::Redraw, "redraw the screen"),
+    // Reloading is automatic; Ctrl+l does it too. Bindable in the config.
+    (&[], Act::Reload, "reload the file"),
+    (
+        &["Ctrl+l"],
+        Act::Redraw,
+        "redraw the screen and reload the file",
+    ),
     (
         &["Tab", "Shift+Tab"],
         Act::List,

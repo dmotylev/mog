@@ -103,12 +103,11 @@ some-command | mog
 | Click a diagram or picture, or `alt-z` | Show it on its own, at full size, the spot clicked staying under the mouse: `hjkl`, the wheel or a drag move around it, `y` copies its source, and a click or `alt-z` again goes back |
 | `s` | Switch between the page and its Markdown source |
 | `alt-c` | Centre pictures, diagrams and tables, or align them left |
-| `r` | Reload the file (also automatic when it changes) |
 | `Tab` | List the open files, starting at the one shown before: `Tab` `Shift-Tab` `j` `k` `gg` `G` move, `Enter` or a click shows one, `x` closes it, `o` moves it out, `Esc` goes back |
 | `[` `]` | Previous and next file |
 | `ctrl-w` | Close the file; closing the last one quits |
 | `ctrl-o` | Move the file to a Rex pane of its own (also in the list) |
-| `ctrl-l` | Redraw the screen |
+| `ctrl-l` | Redraw the screen and reload the file (reloading is also automatic when it changes) |
 | `?` `F1` `alt-/` | Show the keys, by what they do, those in force where you are first; `/` there searches them. While writing an annotation, `F1` or `alt-/` |
 | `q` | Quit; with annotations not sent yet, it asks first, and `q` again quits |
 | `ZZ` | Send the annotations, then quit, as vim writes and quits |
