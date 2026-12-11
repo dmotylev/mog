@@ -356,6 +356,7 @@ pub const MOUSE: &[(&str, &str)] = &[
 
 /// The picture viewer's keys, for the help screen.
 pub const VIEWER: &[(&str, &str)] = &[
+    ("+ - =", "zoom in, out, or back to the starting size"),
     ("hjkl, arrows, wheel, drag", "move around the picture"),
     ("Ctrl+d Ctrl+u, Space", "move by half a screen, or a screen"),
     ("g G 0 $", "go to the top, bottom, left or right edge"),

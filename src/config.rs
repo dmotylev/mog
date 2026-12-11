@@ -32,6 +32,9 @@ pub struct Config {
     /// Centre pictures, diagrams and tables in the pane; true unless set. `c`
     /// toggles it.
     pub centre: Option<bool>,
+    /// How large a picture opens in the viewer: 1 is its natural size,
+    /// where its text is as large as the terminal's.
+    pub viewer_zoom: Option<f64>,
     /// Key bindings per mode, replacing the defaults of the actions named.
     #[serde(default)]
     pub keys: crate::keys::KeyConfig,
@@ -137,6 +140,7 @@ pub fn sample() -> String {
 # size = 50              # or its share of the split, in percent, where width or height is not set
 # reuse = true           # show files in the mog pane already open in the Rex tab
 # centre = true          # centre pictures, diagrams and tables; c toggles it
+# viewer-zoom = 1        # how large a clicked picture opens: 1 has its text as large as the terminal's
 
 [styles]
 # How marked text looks, in Git's colour syntax: effects (bold, dim,

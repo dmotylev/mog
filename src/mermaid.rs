@@ -93,6 +93,11 @@ const MAX_SOURCE: usize = 256 << 10;
 
 /// Renders `src` at `MERMAID_SCALE` device pixels per CSS pixel.
 pub fn render(src: &str, theme: &Theme) -> Result<RgbaImage, String> {
+    render_at(src, theme, MERMAID_SCALE)
+}
+
+/// Renders `src` at `scale` device pixels per CSS pixel.
+pub fn render_at(src: &str, theme: &Theme, scale: f32) -> Result<RgbaImage, String> {
     if src.len() > MAX_SOURCE {
         return Err("diagram source too large".into());
     }
@@ -105,7 +110,7 @@ pub fn render(src: &str, theme: &Theme) -> Result<RgbaImage, String> {
         PngRequest {
             svg: Default::default(),
             options: RasterOptions::default()
-                .with_scale(MERMAID_SCALE)
+                .with_scale(scale)
                 // Unpainted, so the terminal's background shows through:
                 // a translucent window (Rex's Glass style) is not the
                 // colour it reports.

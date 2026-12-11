@@ -318,8 +318,10 @@ impl Gfx {
         scale: f32,
         w: usize,
         text: &str,
+        again: Option<crate::layout::Again>,
     ) -> Frag {
         let (cw, ch, bg) = (self.cw, self.ch, self.bg);
+        let base = key.to_string();
         let (dw, dh, cols, rows) = fit(px.width(), px.height(), scale, w, cw, ch);
         let key = format!("{key}\n{w} {cw} {ch} {}", hex(bg));
         let full = Arc::clone(&px);
@@ -328,7 +330,12 @@ impl Gfx {
         });
         let mut f = Frag::image(rows, cols, Rc::clone(&im), text);
         if let Some(p) = f.images.first_mut() {
-            p.zoom = Some(Rc::new(crate::layout::Zoom { px: full, scale }));
+            p.zoom = Some(Rc::new(crate::layout::Zoom {
+                px: full,
+                scale,
+                key: base,
+                again,
+            }));
         }
         if self.centre { f.centred(cols, w) } else { f }
     }
@@ -444,17 +451,21 @@ impl Hooks for Gfx {
         let theme = self.mermaid_theme();
         let key = format!("m\n{}\n{src}", theme.key());
         let owned = src.to_string();
+        let again: crate::layout::Again = {
+            let (src, theme) = (src.to_string(), theme.clone());
+            Arc::new(move |scale| mermaid::render_at(&src, &theme, scale))
+        };
         match self.jobs.get(&key, move || mermaid::render(&owned, &theme)) {
             None => Err("rendering diagram…".into()),
             Some(Err(e)) => Err(format!("mermaid: {e}")),
-            Some(Ok(px)) => Ok(self.picture_frag(&key, px, MERMAID_SCALE, w, src)),
+            Some(Ok(px)) => Ok(self.picture_frag(&key, px, MERMAID_SCALE, w, src, Some(again))),
         }
     }
 
     fn picture(&mut self, dest: &str, alt: &str, w: usize) -> Result<Frag, String> {
         match self.pixels(dest)? {
             None => Err("loading image…".into()),
-            Some((key, px)) => Ok(self.picture_frag(&key, px, 1.0, w, alt)),
+            Some((key, px)) => Ok(self.picture_frag(&key, px, 1.0, w, alt, None)),
         }
     }
 
@@ -538,6 +549,12 @@ pub struct Pager {
     help: bool,
     /// A diagram or picture shown on its own, filling the pane.
     viewer: Option<Viewer>,
+    /// The viewer's zoom: the one it starts at, from the config, and the
+    /// last one used, which the next picture opens at.
+    pub view_start: f64,
+    pub view_level: f64,
+    /// When the viewer's zoom will have settled, to draw it sharp.
+    viewer_due: Option<Instant>,
     count: Option<usize>,
     /// The cursor: line and column on the page, as vim's in normal mode,
     /// and the column it keeps to going up and down.
@@ -690,6 +707,9 @@ impl Pager {
             hint: true,
             help: false,
             viewer: None,
+            view_start: 1.0,
+            view_level: 1.0,
+            viewer_due: None,
             count: None,
             caret: (0, 0),
             want: 0,
@@ -990,7 +1010,7 @@ impl Pager {
                 tty.write(&b).map_err(|e| e.to_string())?;
                 b.clear();
             }
-            let next = [st.settle, st.recheck, Some(poll)]
+            let next = [st.settle, st.recheck, Some(poll), self.viewer_due]
                 .into_iter()
                 .flatten()
                 .min()
@@ -1018,6 +1038,9 @@ impl Pager {
                 // A tab created in the background may only now have real colours.
                 b.extend_from_slice(COLOR_QUERY.as_bytes());
                 st.resized |= self.measure();
+            }
+            if self.viewer_due.is_some_and(|t| t <= now) {
+                st.redraw = true;
             }
             if st.recheck.is_some_and(|t| t <= now) {
                 st.recheck = None;
@@ -4885,6 +4908,7 @@ impl Pager {
         use crate::resume::{File, Saved};
         let mut st = crate::resume::State {
             args: self.args.clone(),
+            zoom: (self.view_level != self.view_start).then_some(self.view_level),
             ..Default::default()
         };
         for (i, e) in self.files.iter().enumerate() {
@@ -4966,6 +4990,9 @@ impl Pager {
     /// Opens the files of a resumed mog around the one already shown,
     /// which is `st.files[st.cur]`, each as it was left.
     pub fn resume_from(&mut self, st: &crate::resume::State) {
+        if let Some(z) = st.zoom {
+            self.view_level = z;
+        }
         let Some(cur) = st.files.get(st.cur) else {
             return;
         };
@@ -5153,18 +5180,24 @@ fn tilde(dir: &Path) -> String {
     dir.display().to_string()
 }
 
-/// A diagram or picture shown on its own at its natural size, where its
-/// text is as large as the terminal's, panned when larger than the pane.
+/// A diagram or picture shown on its own, zoomed: at 1, its natural size,
+/// where its text is as large as the terminal's; panned when larger than
+/// the pane.
 struct Viewer {
     zoom: Rc<crate::layout::Zoom>,
     /// What `y` copies: a diagram's source, or a picture's alt text.
     text: String,
-    /// At natural size, padded to whole cells, for the cell size it was
-    /// made for.
-    img: Rc<Img>,
+    /// The cell size, and the picture's natural size for it, in device
+    /// pixels.
     cell: (usize, usize),
-    cols: usize,
-    rows: usize,
+    natural: (f64, f64),
+    /// How large it is shown: 1 is natural size.
+    level: f64,
+    /// The image the terminal has, made for this zoom level or, until one
+    /// is, for another, which it stretches.
+    img: Option<Shown>,
+    /// When the zoom last changed: a sharp image waits until it settles.
+    changed: Option<Instant>,
     /// The pane cell of the picture's top left corner as shown: above or
     /// left of the pane when the picture is larger than it.
     at: (isize, isize),
@@ -5175,9 +5208,61 @@ struct Viewer {
     click: bool,
 }
 
-/// The most pixels a picture at natural size may have, so that a giant
-/// diagram does not send hundreds of megabytes to the terminal.
+/// An image of the viewer's picture, as the terminal has it.
+struct Shown {
+    img: Rc<Img>,
+    key: String,
+    /// The zoom level it was made for, and whether it is as sharp as it
+    /// gets there: not while a sharper render is on its way.
+    level: f64,
+    sharp: bool,
+    /// Its pixels per device pixel of the picture at natural size.
+    per: f64,
+    /// Its size in pixels, padded to whole cells.
+    canvas: (u32, u32),
+}
+
+impl Viewer {
+    /// The picture's size in cells.
+    fn size(&self) -> (usize, usize) {
+        let (cw, ch) = self.cell;
+        (
+            ((self.natural.0 * self.level / cw as f64).ceil() as usize).max(1),
+            ((self.natural.1 * self.level / ch as f64).ceil() as usize).max(1),
+        )
+    }
+
+    /// The zoom levels allowed in a pane of `room` cells: down to where
+    /// the picture fits it, if that is below natural size, and up to
+    /// `MAX_ZOOM`, or as far as `VIEWER_PIXELS` allows.
+    fn range(&self, room: (usize, usize)) -> (f64, f64) {
+        let (cw, ch) = self.cell;
+        let (w, h) = self.natural;
+        let fit = ((room.0 * cw) as f64 / w).min((room.1 * ch) as f64 / h);
+        let hi = (VIEWER_PIXELS / (w * h)).sqrt().min(MAX_ZOOM);
+        (fit.min(1.0).min(hi), hi)
+    }
+}
+
+/// `zoom`'s natural size for cells of `cell` device pixels: as on the
+/// page, a 22-pixel row of CSS text to a cell, with no cap on height.
+fn natural_size(zoom: &crate::layout::Zoom, cell: (usize, usize)) -> (f64, f64) {
+    let k = cell.1 as f64 / crate::raster::CSS_PER_ROW / zoom.scale as f64;
+    (
+        (zoom.px.width() as f64 * k).max(1.0),
+        (zoom.px.height() as f64 * k).max(1.0),
+    )
+}
+
+/// The most pixels a picture in the viewer may have, so that a giant
+/// diagram, or a deep zoom, does not send hundreds of megabytes to the
+/// terminal.
 const VIEWER_PIXELS: f64 = 16_000_000.0;
+/// The viewer's zoom: how far in, and by how much a step.
+const MAX_ZOOM: f64 = 8.0;
+const ZOOM_STEP: f64 = 1.25;
+/// How long the zoom stays put before a sharp image is made for it.
+const SETTLE: Duration = Duration::from_millis(300);
 
 impl Pager {
     /// Shows `p` on its own, if it is a diagram or a picture, keeping the
@@ -5198,7 +5283,6 @@ impl Pager {
         } else {
             p.text.clone()
         };
-        let (img, cols, rows) = self.natural(&zoom);
         let (vc, vr) = self.viewer_room();
         // Where the picture is in the pane now.
         let mut from = (p.col as isize, p.line as isize - self.top as isize);
@@ -5226,44 +5310,26 @@ impl Pager {
                 }
             },
         };
-        self.viewer = Some(Viewer {
+        let cell = (self.gfx.cw.max(1), self.gfx.ch.max(1));
+        let mut v = Viewer {
+            natural: natural_size(&zoom, cell),
             zoom,
             text,
-            img,
-            cell: (self.gfx.cw, self.gfx.ch),
-            cols,
-            rows,
+            cell,
+            level: 1.0,
+            img: None,
+            changed: None,
             at: (0, 0),
             drag: None,
             click: false,
-        });
-        self.zoom_viewer(anchor, from, (p.cols, p.rows));
+        };
+        let (lo, hi) = v.range((vc, vr));
+        v.level = self.view_level.clamp(lo, hi);
+        self.viewer = Some(v);
+        self.place_viewer(anchor, from, (p.cols, p.rows));
         self.hover = None;
         self.blank(b);
         true
-    }
-
-    /// `zoom` at natural size, padded to whole cells: the image and its
-    /// size in cells.
-    fn natural(&mut self, zoom: &Rc<crate::layout::Zoom>) -> (Rc<Img>, usize, usize) {
-        let (cw, ch) = (self.gfx.cw.max(1), self.gfx.ch.max(1));
-        let (sw, sh) = (zoom.px.width(), zoom.px.height());
-        // As on the page, a CSS pixel row of text to a cell, but with no
-        // cap on height: only on the pixels in all.
-        let mut k = ch as f64 / crate::raster::CSS_PER_ROW / zoom.scale as f64;
-        let area = sw as f64 * sh as f64 * k * k;
-        if area > VIEWER_PIXELS {
-            k *= (VIEWER_PIXELS / area).sqrt();
-        }
-        let dw = ((sw as f64 * k) as u32).max(1);
-        let dh = ((sh as f64 * k) as u32).max(1);
-        let (cols, rows) = ((dw as usize).div_ceil(cw), (dh as usize).div_ceil(ch));
-        let px = Arc::clone(&zoom.px);
-        let key = format!("view {:p}\n{cw} {ch}", Rc::as_ptr(zoom));
-        let img = self.gfx.image(key, move || {
-            scaled(&px, dw, dh, (cols * cw) as u32, (rows * ch) as u32)
-        });
-        (img, cols, rows)
     }
 
     /// The nearest picture to the cursor that the viewer can show.
@@ -5301,27 +5367,52 @@ impl Pager {
         (self.cols.max(1), self.rows.saturating_sub(1).max(1))
     }
 
-    /// Places the picture so that the spot at `anchor`, a pane cell, stays
-    /// there: the spot it was when the picture was at `from` and `size`, in
-    /// cells.
-    fn zoom_viewer(&mut self, anchor: (usize, usize), from: (isize, isize), size: (usize, usize)) {
+    /// Places the picture, as now sized, so that the spot at `anchor`, a
+    /// pane cell, stays there: the spot it was when the picture was at
+    /// `from` and `size`, in cells.
+    fn place_viewer(&mut self, anchor: (usize, usize), from: (isize, isize), size: (usize, usize)) {
         let Some(v) = &mut self.viewer else {
             return;
         };
+        let to = v.size();
         let keep = |a: usize, from: isize, n: usize, to: usize| {
             let f = ((a as f64 + 0.5 - from as f64) / n.max(1) as f64).clamp(0.0, 1.0);
             (a as f64 + 0.5 - f * to as f64).round() as isize
         };
         v.at = (
-            keep(anchor.0, from.0, size.0, v.cols),
-            keep(anchor.1, from.1, size.1, v.rows),
+            keep(anchor.0, from.0, size.0, to.0),
+            keep(anchor.1, from.1, size.1, to.1),
         );
         self.clamp_viewer();
+    }
+
+    /// Zooms to `level`, within what the picture allows, keeping the
+    /// middle of what shows in place.
+    fn zoom_viewer(&mut self, level: f64) {
+        let room = self.viewer_room();
+        let Some(v) = &mut self.viewer else {
+            return;
+        };
+        let (lo, hi) = v.range(room);
+        let level = level.clamp(lo, hi);
+        if (level - v.level).abs() < 1e-9 {
+            return;
+        }
+        let (from, size) = (v.at, v.size());
+        let mid = |at: isize, n: usize, room: usize| {
+            ((at.max(0) + (at + n as isize).min(room as isize)) / 2).max(0) as usize
+        };
+        let anchor = (mid(from.0, size.0, room.0), mid(from.1, size.1, room.1));
+        v.level = level;
+        v.changed = Some(Instant::now());
+        self.view_level = level;
+        self.place_viewer(anchor, from, size);
     }
 
     /// Goes back to the page.
     fn close_viewer(&mut self, b: &mut Vec<u8>) {
         self.viewer = None;
+        self.viewer_due = None;
         self.drawn_top = None;
         self.blank(b);
     }
@@ -5333,7 +5424,7 @@ impl Pager {
         let Some(v) = &mut self.viewer else {
             return;
         };
-        let (c, r) = (v.cols, v.rows);
+        let (c, r) = v.size();
         let bound = |at: isize, n: usize, room: usize| {
             let end = room as isize - n as isize;
             at.clamp(end.min(0), end.max(0))
@@ -5348,7 +5439,7 @@ impl Pager {
         let Some(v) = &mut self.viewer else {
             return;
         };
-        let (c, r) = (v.cols, v.rows);
+        let (c, r) = v.size();
         if c > room.0 {
             v.at.0 = v.at.0.saturating_add(dx);
         }
@@ -5364,10 +5455,14 @@ impl Pager {
         let (vc, vr) = (vc as isize, vr as isize);
         let ctrl = k.mods().contains(Mods::CTRL);
         let sx = (vc / 8).max(1);
+        let level = self.viewer.as_ref().map_or(1.0, |v| v.level);
         // How far the picture moves: right and down.
         let (dx, dy) = match k.key() {
             Key::Esc | Key::Char('q') => return self.close_viewer(b),
             _ if self.keys.page.binds(Act::View, k) => return self.close_viewer(b),
+            Key::Char('+') => return self.zoom_viewer(level * ZOOM_STEP),
+            Key::Char('-') => return self.zoom_viewer(level / ZOOM_STEP),
+            Key::Char('=') => return self.zoom_viewer(self.view_start),
             Key::Char('y') => {
                 let text = self
                     .viewer
@@ -5401,8 +5496,8 @@ impl Pager {
         self.pan_viewer(dx, dy);
     }
 
-    /// Handles the mouse in the viewer: the wheel and dragging pan; a click
-    /// goes back to the page.
+    /// Handles the mouse in the viewer: the wheel and dragging pan, and a
+    /// click goes back to the page.
     fn viewer_mouse(&mut self, m: Mouse, b: &mut Vec<u8>) {
         let Some(v) = &mut self.viewer else {
             return;
@@ -5433,28 +5528,121 @@ impl Pager {
         }
     }
 
+    /// Makes the image for the zoom level once the zoom has settled; until
+    /// then, the terminal stretches the one it has. A diagram zoomed past
+    /// the pixels it was drawn with is drawn again, in the background, at
+    /// a scale where it is sharp.
+    fn sharpen(&mut self, b: &mut Vec<u8>) {
+        let Some(v) = &self.viewer else {
+            return;
+        };
+        if v.img
+            .as_ref()
+            .is_some_and(|s| s.level == v.level && s.sharp)
+        {
+            self.viewer_due = None;
+            return;
+        }
+        if v.img.is_some()
+            && let Some(t) = v.changed
+            && Instant::now() < t + SETTLE
+        {
+            self.viewer_due = Some(t + SETTLE);
+            return;
+        }
+        self.viewer_due = None;
+        let zoom = Rc::clone(&v.zoom);
+        let (level, natural, cell, (cols, rows)) = (v.level, v.natural, v.cell, v.size());
+        // Device pixels per pixel of what it was drawn with.
+        let k = natural.0 * level / zoom.px.width() as f64;
+        let mut sharp = true;
+        let px = match &zoom.again {
+            Some(again) if k > 1.0 => {
+                // Whole scales, so that a few renders serve every level.
+                let scale = (zoom.scale as f64 * k).ceil() as f32;
+                let key = format!("{}\n@{scale}", zoom.key);
+                let again = Arc::clone(again);
+                match self.gfx.jobs.get(&key, move || again(scale)) {
+                    Some(Ok(px)) => px,
+                    Some(Err(_)) => Arc::clone(&zoom.px),
+                    // Drawn when it is ready; until then, stretched.
+                    None if v.img.is_some() => return,
+                    None => {
+                        sharp = false;
+                        Arc::clone(&zoom.px)
+                    }
+                }
+            }
+            _ => Arc::clone(&zoom.px),
+        };
+        // Never more pixels than it has: past that, the terminal stretches.
+        let k = (natural.0 * level / px.width() as f64).min(1.0);
+        let iw = ((px.width() as f64 * k).round() as u32).max(1);
+        let ih = ((px.height() as f64 * k).round() as u32).max(1);
+        let per = iw as f64 / (natural.0 * level);
+        let canvas = (
+            (((cols * cell.0) as f64 * per).ceil() as u32).max(iw),
+            (((rows * cell.1) as f64 * per).ceil() as u32).max(ih),
+        );
+        let key = format!(
+            "view {:p} {iw}x{ih} {}x{}",
+            Rc::as_ptr(&zoom),
+            canvas.0,
+            canvas.1
+        );
+        let img = self
+            .gfx
+            .image(key.clone(), move || scaled(&px, iw, ih, canvas.0, canvas.1));
+        let shown = Shown {
+            img,
+            key,
+            level,
+            sharp,
+            per: per * level,
+            canvas,
+        };
+        let old = self.viewer.as_mut().and_then(|v| v.img.replace(shown));
+        // The terminal lets go of the one before.
+        if let Some(old) = old
+            && self
+                .viewer
+                .as_ref()
+                .and_then(|v| v.img.as_ref())
+                .is_some_and(|s| s.key != old.key)
+        {
+            let _ = write!(b, "\x1b_Ga=d,d=I,q=2,i={}\x1b\\", old.img.id);
+            self.gfx.imgs.remove(&old.key);
+            self.placed.remove(&old.img.id);
+        }
+    }
+
     fn draw_viewer(&mut self, b: &mut Vec<u8>) {
         // Made again if the cells changed size, as on a font change.
-        let cell = (self.gfx.cw, self.gfx.ch);
-        if let Some(v) = &self.viewer
+        let cell = (self.gfx.cw.max(1), self.gfx.ch.max(1));
+        if let Some(v) = &mut self.viewer
             && v.cell != cell
         {
-            let zoom = Rc::clone(&v.zoom);
-            let (img, cols, rows) = self.natural(&zoom);
-            if let Some(v) = &mut self.viewer {
-                (v.img, v.cols, v.rows, v.cell) = (img, cols, rows, cell);
+            v.cell = cell;
+            v.natural = natural_size(&v.zoom, cell);
+            v.changed = None;
+            if let Some(s) = &mut v.img {
+                s.sharp = false;
+                s.level = -1.0;
             }
         }
+        self.sharpen(b);
         self.clamp_viewer();
         let Some(v) = &self.viewer else {
             return;
         };
         let (vc, vr) = self.viewer_room();
         let (cw, ch) = cell;
-        let img = Rc::clone(&v.img);
+        let (cols, rows) = v.size();
         // Upload before the synchronized frame, so it stays short.
-        if !img.sent.get() {
-            img.transmit(b);
+        if let Some(s) = &v.img
+            && !s.img.sent.get()
+        {
+            s.img.transmit(b);
         }
         // Line by line, not with ESC [2J: Rex drops pictures cleared with
         // the screen, the page's and this one. Placing it again replaces it.
@@ -5466,22 +5654,27 @@ impl Pager {
         let (left, top) = (ax.max(0) as usize, ay.max(0) as usize);
         // The part on the pane, in whole cells.
         let (x, y) = ((-ax).max(0) as usize, (-ay).max(0) as usize);
-        let c = (v.cols - x).min(vc - left);
-        let r = (v.rows - y).min(vr - top);
-        let place = format!(
-            "\x1b[{};{}H\x1b_Ga=p,q=2,C=1,i={},p=1,x={},y={},w={},h={},c={c},r={r}\x1b\\",
-            top + 1,
-            left + 1,
-            img.id,
-            x * cw,
-            y * ch,
-            c * cw,
-            r * ch,
-        );
-        b.extend_from_slice(place.as_bytes());
-        self.placed.insert(img.id);
-        // The bottom line: what the keys do, or a message; where the view
-        // is, across and down, as on the page.
+        let c = cols.saturating_sub(x).min(vc - left).max(1);
+        let r = rows.saturating_sub(y).min(vr - top).max(1);
+        if let Some(s) = &v.img {
+            // Its pixels per device pixel of the picture as shown.
+            let f = s.per / v.level;
+            let px = |n: usize, len: usize| (n * len) as f64 * f;
+            let sx = (px(x, cw).round() as u32).min(s.canvas.0 - 1);
+            let sy = (px(y, ch).round() as u32).min(s.canvas.1 - 1);
+            let sw = (px(c, cw).round() as u32).clamp(1, s.canvas.0 - sx);
+            let sh = (px(r, ch).round() as u32).clamp(1, s.canvas.1 - sy);
+            let _ = write!(
+                b,
+                "\x1b[{};{}H\x1b_Ga=p,q=2,C=1,i={},p=1,x={sx},y={sy},w={sw},h={sh},c={c},r={r}\x1b\\",
+                top + 1,
+                left + 1,
+                s.img.id,
+            );
+            self.placed.insert(s.img.id);
+        }
+        // The bottom line: what the keys do, or a message; the zoom, and
+        // where the view is, across and down, as on the page.
         let dim = Style {
             dim: true,
             ..Style::default()
@@ -5492,19 +5685,22 @@ impl Pager {
             .first(Act::View)
             .map(|k| format!("click or {k}: back"));
         let back = back.as_deref().unwrap_or("click: back");
-        let fits = v.cols <= vc && v.rows <= vr;
+        let fits = cols <= vc && rows <= vr;
         let text = if !self.message.is_empty() {
             self.message.clone()
         } else if fits {
-            format!("{back} · y copies")
+            format!("{back} · + - zoom · y copies")
         } else {
-            format!("{back} · drag or hjkl: move · y copies")
+            format!("{back} · + - zoom · drag or hjkl: move · y copies")
         };
         let mut parts = Vec::new();
-        if let Some(g) = gauge(x, vc, v.cols) {
+        if (v.level - 1.0).abs() > 0.005 {
+            parts.push((format!("{:.0}%", v.level * 100.0), Mark::Quiet));
+        }
+        if let Some(g) = gauge(x, vc, cols) {
             parts.push((format!("↔ {g}"), Mark::Gauge));
         }
-        if let Some(g) = gauge(y, vr, v.rows) {
+        if let Some(g) = gauge(y, vr, rows) {
             parts.push((format!("↕ {g}"), Mark::Gauge));
         }
         let right = self.boxes(parts);
@@ -6014,6 +6210,8 @@ mod tests {
             zoom: Some(Rc::new(crate::layout::Zoom {
                 px: Arc::new(image::RgbaImage::new(3000, 1500)),
                 scale: 3.0,
+                key: format!("z{id}"),
+                again: None,
             })),
         }
     }
@@ -6027,7 +6225,7 @@ mod tests {
         p.handle_key(press("Alt+z"), &mut b);
         let v = p.viewer.as_ref().expect("alt-z opens the nearest picture");
         // A 45-pixel cell holds a 22-pixel row of text: 3000 / 3 * 45 / 22.
-        assert_eq!((v.cols, v.rows), (103, 23));
+        assert_eq!(v.size(), (103, 23));
         assert_eq!(v.text, "graph LR\n  A --> B");
         // The spot under the cursor stays there: 0.55 of the way across,
         // 0.5 down.
@@ -6070,6 +6268,114 @@ mod tests {
         p.handle_key(press("Alt+z"), &mut b);
         p.handle_key(press("Esc"), &mut b);
         assert!(p.viewer.is_none(), "and so does Esc");
+    }
+
+    /// Draws the viewer as if its zoom had settled long ago.
+    fn settled(p: &mut Pager, b: &mut Vec<u8>) -> String {
+        if let Some(v) = &mut p.viewer {
+            v.changed = None;
+        }
+        b.clear();
+        p.draw(b);
+        String::from_utf8_lossy(b).into_owned()
+    }
+
+    #[test]
+    fn viewer_zooms() {
+        let mut p = pager(20, vec![zoomable(2, 3, 7)]);
+        p.caret = (3, 5);
+        let mut b = Vec::new();
+        p.handle_key(press("Alt+z"), &mut b);
+        settled(&mut p, &mut b);
+        let first = p.viewer.as_ref().unwrap().img.as_ref().unwrap().img.id;
+        // Around the middle of what shows: cell (15, 2).
+        p.handle_key(KeyInput::new(Key::Char('+'), Mods::NONE), &mut b);
+        let v = p.viewer.as_ref().unwrap();
+        assert_eq!((v.level, v.size(), v.at), (1.25, (128, 29), (-67, -11)));
+        assert_eq!(p.view_level, 1.25, "the next picture opens at it");
+        // Until it settles, the terminal stretches the image it has.
+        b.clear();
+        p.draw(&mut b);
+        let s = String::from_utf8_lossy(&b).into_owned();
+        assert!(p.viewer_due.is_some());
+        assert!(
+            s.contains(&format!("i={first},p=1,x=1072,y=396,w=480,h=144,c=30,r=4")),
+            "{s:?}"
+        );
+        let s = settled(&mut p, &mut b);
+        let v = p.viewer.as_ref().unwrap();
+        let now = v.img.as_ref().unwrap();
+        assert!(now.level == 1.25 && now.sharp && now.img.id != first);
+        assert!(
+            s.contains(&format!("\x1b_Ga=d,d=I,q=2,i={first}\x1b\\")),
+            "the old one goes"
+        );
+        assert!(s.contains("x=1340,y=495,w=600,h=180,c=30,r=4"), "{s:?}");
+        assert!(p.viewer_due.is_none());
+        // As far as the pixels allow, and down to where it fits the pane.
+        for _ in 0..20 {
+            p.handle_key(KeyInput::new(Key::Char('+'), Mods::NONE), &mut b);
+        }
+        let hi = p.viewer.as_ref().unwrap().level;
+        assert!((hi - (16e6 / (3000.0 * 1500.0 * (15.0 / 22.0f64).powi(2))).sqrt()).abs() < 1e-9);
+        for _ in 0..20 {
+            p.handle_key(press("-"), &mut b);
+        }
+        let v = p.viewer.as_ref().unwrap();
+        assert!(
+            (v.level - 180.0 / (1500.0 * 15.0 / 22.0)).abs() < 1e-9,
+            "{}",
+            v.level
+        );
+        assert!(v.size().0 <= 30 && v.size().1 <= 4);
+        p.handle_key(press("="), &mut b);
+        assert_eq!(p.viewer.as_ref().unwrap().level, 1.0, "= goes back");
+        // The wheel with Ctrl or Alt does not zoom: neither reaches mog
+        // reliably, through macOS, Rex and a remote connection.
+        let m = |button| Mouse {
+            button,
+            col: 2,
+            row: 1,
+            release: false,
+        };
+        p.mouse(m(80), &mut b);
+        p.mouse(m(72), &mut b);
+        assert_eq!(p.viewer.as_ref().unwrap().level, 1.0);
+    }
+
+    #[test]
+    fn viewer_draws_diagrams_again_to_zoom_in_sharp() {
+        let mut z = zoomable(2, 3, 7);
+        let again: crate::layout::Again = Arc::new(|scale| {
+            let k = scale as f64 / 3.0;
+            Ok(image::RgbaImage::new(
+                (3000.0 * k) as u32,
+                (1500.0 * k) as u32,
+            ))
+        });
+        if let Some(zoom) = &mut z.zoom {
+            Rc::get_mut(zoom).unwrap().again = Some(again);
+        }
+        let mut p = pager(20, vec![z]);
+        let mut b = Vec::new();
+        p.handle_key(press("Alt+z"), &mut b);
+        settled(&mut p, &mut b);
+        for _ in 0..3 {
+            p.handle_key(KeyInput::new(Key::Char('+'), Mods::NONE), &mut b);
+        }
+        // 1.95 times: drawn again at 5x, as 3x has too few pixels.
+        let want = p.viewer.as_ref().unwrap().size().0 * 20;
+        let start = Instant::now();
+        loop {
+            settled(&mut p, &mut b);
+            let s = p.viewer.as_ref().unwrap().img.as_ref().unwrap();
+            if s.level != 1.0 && s.sharp {
+                assert!(s.canvas.0 >= want as u32 - 1, "{} {want}", s.canvas.0);
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "never drawn");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
