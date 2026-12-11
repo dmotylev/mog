@@ -100,7 +100,7 @@ some-command | mog
 | Mouse wheel | Scroll three lines |
 | `Esc` | Clear the search highlight and the selection |
 | Click | Put the cursor there |
-| Click a diagram or picture, or `alt-z` | Show it on its own, at full size, the spot clicked staying under the mouse: `hjkl`, the wheel or a drag move around it, `y` copies its source, and a click or `alt-z` again goes back |
+| Click a diagram or picture, or `alt-z` | Show it on its own, at full size, the spot clicked staying under the mouse: `+` `-` zoom, `=` goes back to the starting size, `hjkl`, the wheel or a drag move around it, `y` copies its source, and a click or `alt-z` again goes back |
 | `s` | Switch between the page and its Markdown source |
 | `alt-c` | Centre pictures, diagrams and tables, or align them left |
 | `Tab` | List the open files, starting at the one shown before: `Tab` `Shift-Tab` `j` `k` `gg` `G` move, `Enter` or a click shows one, `x` closes it, `o` moves it out, `Esc` goes back |
@@ -150,6 +150,7 @@ height = 20      # its height in rows, above or below
 size = 40        # or its share of the split in percent, where those are not set
 reuse = true     # show files in the mog pane already open in the Rex tab
 centre = true    # centre pictures, diagrams and tables; c toggles it
+viewer-zoom = 1.5  # how large a clicked picture opens; 1 has its text as large as the terminal's
 
 [styles]         # was [colours], which still works
 highlight = "#ffd628"            # behind annotated text: a tint
@@ -416,9 +417,13 @@ it; a diagram copies as its full source. mog makes its own selection, so hold
 your terminal's modifier key, usually `⌥` on macOS or `Shift`, while dragging
 to get the terminal's selection instead.
 
-A diagram too big for the page is drawn smaller there, but rendered once at
-three times the size: a click, or `alt-z` for the one nearest the cursor,
-shows it filling the pane with its text as large as the terminal's.
+A diagram too big for the page is drawn smaller there. A click, or `alt-z`
+for the one nearest the cursor, shows it filling the pane with its text as
+large as the terminal's, or at `viewer-zoom`. Zooming in stays sharp: a
+diagram is drawn again at a larger scale, in the background, once the zoom
+settles; until then the terminal stretches the picture it has, so zooming
+sends nothing over a remote connection. A picture zooms up to its own
+pixels sharp, and stretched past them.
 Text uses the whole width, with no margins, so copied lines have no added indent.
 Pictures have transparent backgrounds, so they sit on the terminal's own
 background, including a translucent one such as Rex's Glass style; the text

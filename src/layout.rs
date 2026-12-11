@@ -165,7 +165,15 @@ pub struct Zoom {
     pub px: std::sync::Arc<image::RgbaImage>,
     /// Device pixels per CSS pixel in `px`.
     pub scale: f32,
+    /// What it is cached by.
+    pub key: String,
+    /// Renders it again at another scale, sharp when zoomed in past `px`:
+    /// diagrams, which are drawn from vectors; not pictures.
+    pub again: Option<Again>,
 }
+
+/// Renders a picture at a scale, in device pixels per CSS pixel.
+pub type Again = std::sync::Arc<dyn Fn(f32) -> Result<image::RgbaImage, String> + Send + Sync>;
 
 /// Where a table's cells are, so a selection can follow them.
 #[derive(Clone, Debug, Default)]

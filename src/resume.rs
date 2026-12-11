@@ -86,6 +86,9 @@ pub struct State {
     pub cur: usize,
     /// The options it was started with, without the file.
     pub args: Vec<String>,
+    /// The picture viewer's zoom, when changed from the config's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f64>,
 }
 
 /// This mog's part in the protocol, when Rex offers it.
@@ -443,6 +446,7 @@ mod tests {
             }],
             cur: 0,
             args: vec!["--theme=forest".into()],
+            zoom: Some(1.5625),
         };
         r.save(&st);
         assert_eq!(load(&r.id), Ok(st));

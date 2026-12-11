@@ -386,7 +386,14 @@ fn run(mut cli: Cli, token: Option<String>) -> Result<(), String> {
     gfx.centre = cfg.centre.unwrap_or(true);
     gfx.remote = cfg.remote_images.unwrap_or(true);
     let restart_on_upgrade = cfg.restart_on_upgrade.unwrap_or(false);
+    let zoom = cfg.viewer_zoom.unwrap_or(1.0);
+    if !(0.1..=8.0).contains(&zoom) {
+        return Err(format!(
+            "viewer-zoom = {zoom}: use 0.1 to 8; 1 is natural size"
+        ));
+    }
     let mut pager = Pager::new(name, key, load, src, gfx);
+    (pager.view_start, pager.view_level) = (zoom, zoom);
     pager.from = std::env::var("MOG_FROM").ok();
     if cli.review {
         pager.ask_review();
