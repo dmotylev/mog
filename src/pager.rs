@@ -6827,7 +6827,7 @@ mod tests {
         let typed = |p: &mut Pager, b: &mut Vec<u8>, s: &str| {
             for c in s.chars() {
                 let k = match c {
-                    '\n' => "Enter".to_string(),
+                    '\n' => "Shift+Enter".to_string(),
                     ' ' => "Space".to_string(),
                     c => c.to_string(),
                 };
@@ -7096,10 +7096,10 @@ mod tests {
         for (w, want) in [
             (
                 120,
-                " Your annotation. Esc keeps it, Enter starts a line, alt-/ shows the keys.",
+                " Your annotation. Enter keeps it, shift-Enter starts a line, alt-/ shows the keys.",
             ),
-            (60, " Esc keeps it · Enter: new line · alt-/: keys"),
-            (30, " Esc keeps · alt-/ keys"),
+            (60, " Enter keeps it · shift-Enter: new line · alt-/: keys"),
+            (30, " Enter keeps · alt-/ keys"),
             (16, " alt-/ keys"),
         ] {
             assert_eq!(p.edit_hint(w), want.replace("alt-/", &k), "{w}");
@@ -7233,13 +7233,23 @@ mod tests {
             "a band under the line"
         );
         assert!(
-            p.doc.lines[ship + 1].plain().contains("Esc keeps"),
+            p.doc.lines[ship + 1].plain().contains("Enter keeps"),
             "with a hint: {}",
             p.doc.lines[ship + 1].plain()
         );
-        // Enter starts a line; Esc keeps it and goes back to the page.
+        // Shift+Enter starts a line, as in a chat; Enter keeps it and goes
+        // back to the page.
         assert_eq!(p.mode(), 2);
-        for k in ["h", "i", "Enter", "y", "o", "Left", "Backspace", "Esc"] {
+        for k in [
+            "h",
+            "i",
+            "Shift+Enter",
+            "y",
+            "o",
+            "Left",
+            "Backspace",
+            "Enter",
+        ] {
             assert!(!p.key(press(k), &mut b));
         }
         assert!(p.edit.is_none());
