@@ -27,6 +27,7 @@ An experiment. Tested in [Rex](https://www.superlogical.com/rex) and
 graphics, such as kitty and WezTerm, may work but are untested; run
 `kitty_probe.py` (see below) to check yours.
 Without graphics support, or with `--no-images`, it falls back to styled text.
+What changed in each release: [CHANGELOG.md](CHANGELOG.md).
 
 Mermaid diagrams are rendered in-process by
 [merman](https://github.com/Latias94/merman), a Rust port of Mermaid, so no
@@ -259,10 +260,12 @@ When the agent shows you a document, you can answer it passage by passage.
 
 Select some text, or put the cursor on a word, and press `a`. A band opens
 under it, across the pane, and you write your annotation there, in insert
-mode: `Enter` starts a new line, and the keys of a shell prompt move and
-delete: the arrows, `Alt-←` `Alt-→` by words, `Home` `End` or `ctrl-a`
-`ctrl-e`, `ctrl-w` the word before, `ctrl-u` and `ctrl-k` to the line's start
-and end. `Esc` keeps it and goes back to normal mode, on the band.
+mode. As in a chat, `Enter` keeps it and goes back to normal mode, on the
+band, and so does `Esc`; `Shift-Enter` starts a new line, or `Alt-Enter` or
+`ctrl-j` where the terminal does not tell Shift-Enter from Enter. The keys of
+a shell prompt move and delete: the arrows, `Alt-←` `Alt-→` by words, `Home`
+`End` or `ctrl-a` `ctrl-e`, `ctrl-w` the word before, `ctrl-u` and `ctrl-k`
+to the line's start and end.
 
 The page is read-only; a band is text you edit as in vim. With the cursor
 on a band, the motions you move with on the page move in it, `v` and `V`

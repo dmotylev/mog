@@ -112,10 +112,14 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >
-          gh release create "$GITHUB_REF_NAME" dist/*
-          --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
-          --title "mog $GITHUB_REF_NAME"
+        # This version's section of CHANGELOG.md, without its heading,
+        # goes before the notes GitHub makes; with none, those alone.
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          awk -v v="$v" '/^## /{p = ($2 == v); next} p' CHANGELOG.md > notes.md 2>/dev/null || : > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --notes-file notes.md --title "mog $GITHUB_REF_NAME"
       # Writes Formula/mog.rb in dmotylev/homebrew-tap. Needs the TAP_TOKEN
       # secret of the release environment: a fine-grained token with
       # contents write on that repository only. In this job, so one approval
