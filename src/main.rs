@@ -994,6 +994,16 @@ mod rex_tests {
     use super::*;
 
     #[test]
+    fn this_version_is_in_the_changelog() {
+        let log = include_str!("../CHANGELOG.md");
+        let head = format!("## {} ", env!("CARGO_PKG_VERSION"));
+        assert!(
+            log.lines().any(|l| l.starts_with(&head)),
+            "CHANGELOG.md has no section {head:?}: its release notes would be empty"
+        );
+    }
+
+    #[test]
     fn resumed_options_this_mog_does_not_know_are_dropped() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let (kept, dropped) = known_args(&args(&[

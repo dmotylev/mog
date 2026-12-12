@@ -1,0 +1,68 @@
+# Changelog
+
+What changed in each release, newest first. A release's section here is the
+top of its notes on GitHub.
+
+## 0.13.0 — 2026-12-12
+
+### Changed
+
+- Writing an annotation, `Enter` now keeps it, as in a chat, and
+  `Shift-Enter` starts a new line. `Esc` still keeps it too. Where the
+  terminal does not tell `Shift-Enter` from `Enter`, `Alt-Enter` or `ctrl-j`
+  starts a line. To get the old keys back, put this in
+  `~/.config/mog/config.toml`:
+
+  ```toml
+  [keys.edit]
+  save = "Esc"
+  newline = ["Enter", "Shift+Enter", "Alt+Enter", "Ctrl+j"]
+  ```
+
+### Added
+
+- This changelog. Each release's notes on GitHub start with its section.
+
+## 0.12.0 — 2026-12-11
+
+### Added
+
+- Zoom in the picture viewer: `+` and `-` by steps of 1.25, `=` back to the
+  starting size. `viewer-zoom` in the config sets that size; the next picture
+  opens at the last zoom used. Zooming stays sharp: a diagram is drawn again
+  at a larger scale once the zoom settles, and until then the terminal
+  stretches the picture it has, so nothing is sent while you zoom.
+
+## 0.11.1 — 2026-12-10
+
+### Changed
+
+- `r` no longer reloads the file; reloading is automatic, and `ctrl-l` now
+  redraws and reloads. The `reload` action can still be bound in the config.
+
+## 0.11.0 — 2026-12-10
+
+### Added
+
+- The picture viewer: a click on a diagram or picture, or `alt-z` for the one
+  nearest the cursor, shows it at its natural size, its text as large as the
+  terminal's, the spot clicked staying in place. A drag, `hjkl` or the wheel
+  move around it, `y` copies its source, and a click or `alt-z` again goes
+  back.
+
+## 0.10.3 — 2026-12-10
+
+### Changed
+
+- `q` asks first when annotations are not sent yet; `ZZ` sends them and
+  quits; `ZQ` and `ctrl-c` quit at once.
+
+## 0.10.0 to 0.10.2 — 2026-12-10
+
+### Changed
+
+- Keys as in vim, without the obstacles: a cursor, normal, insert and visual
+  modes, annotation bands edited with vim's commands, the page's own keys
+  moved to `ctrl-` and `alt-`, and help on `?`, `F1` or `alt-/`.
+- Restarts and resumes are safe across upgrades: a newer mog reads every
+  older saved state.

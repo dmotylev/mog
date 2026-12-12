@@ -304,13 +304,15 @@ pub const BAND: Table = &[
 
 pub const EDIT: Table = &[
     (&["Alt+/", "F1"], Act::Help, "show the keys"),
+    // As in a chat: Enter is done, Shift+Enter a new line. Alt+Enter and
+    // Ctrl+j start one in any terminal, where Shift+Enter arrives as Enter.
     (
-        &["Esc"],
+        &["Enter", "Esc"],
         Act::Save,
         "done: keep the annotation, or drop it if empty",
     ),
     (
-        &["Enter", "Shift+Enter", "Alt+Enter", "Ctrl+j"],
+        &["Shift+Enter", "Alt+Enter", "Ctrl+j"],
         Act::Newline,
         "start a new line",
     ),
