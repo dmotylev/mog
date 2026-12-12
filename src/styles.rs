@@ -42,11 +42,13 @@ pub struct Styles {
     pub mode_normal: Paint,
     pub mode_insert: Paint,
     pub mode_visual: Paint,
+    /// Keys named in hints.
+    pub key: Paint,
 }
 
 /// The names in the config, what each is for, and its default as written
 /// there.
-pub const NAMES: [(&str, &str, &str); 11] = [
+pub const NAMES: [(&str, &str, &str); 12] = [
     ("highlight", "behind annotated text", "#ffd628"),
     ("band", "annotation bands", "#aa8700"),
     (
@@ -79,6 +81,7 @@ pub const NAMES: [(&str, &str, &str); 11] = [
         "#ffd628 normal",
     ),
     ("mode-visual", "visual mode", "#c6a0f6 normal"),
+    ("key", "keys named in hints, among their dim words", "bold"),
 ];
 
 fn tint(rgb: [u8; 3], light: u32, dark: u32, fallback: &'static str) -> Paint {
@@ -105,6 +108,7 @@ impl Default for Styles {
             mode_normal: exact(NAMES[8].2),
             mode_insert: exact(NAMES[9].2),
             mode_visual: exact(NAMES[10].2),
+            key: exact(NAMES[11].2),
         }
     }
 }
@@ -128,6 +132,7 @@ impl Styles {
                 "mode-normal" => &mut st.mode_normal,
                 "mode-insert" => &mut st.mode_insert,
                 "mode-visual" => &mut st.mode_visual,
+                "key" => &mut st.key,
                 _ => return Err(format!("no style {name:?}")),
             };
             *old = parse(value, *old).map_err(|e| format!("{name}: {e}"))?;

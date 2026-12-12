@@ -514,13 +514,7 @@ pub fn band_rows(
         };
         let end_cursor = cursor == Some(k + n);
         if placeholder {
-            cs.extend(cells(
-                hint,
-                &Style {
-                    dim: true,
-                    ..st.clone()
-                },
-            ));
+            cs.extend(crate::layout::hint_cells(hint, &st));
         }
         let text_w = w.saturating_sub(indent + MARGIN).max(1);
         let mut rows = if cs.is_empty() {

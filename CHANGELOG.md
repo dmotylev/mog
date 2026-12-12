@@ -3,6 +3,17 @@
 What changed in each release, newest first. A release's section here is the
 top of its notes on GitHub.
 
+## 0.13.1 — 2026-12-12
+
+### Changed
+
+- Hints show keys in bold among dim words, like a keycap legend: `Enter keep ·
+  Shift-Enter new line · opt-/ all keys`. `key` under `[styles]` sets how
+  keys look.
+- While you write an annotation, the bottom line says how to keep it and how
+  to start a line. In a narrow pane, an empty annotation's hint keeps how to
+  finish, `Enter keep`, the longest.
+
 ## 0.13.0 — 2026-12-12
 
 ### Changed

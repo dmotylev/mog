@@ -2290,20 +2290,23 @@ impl Pager {
         }
         let gap = if right.is_empty() { 0 } else { 2 };
         let left = room.saturating_sub(width(&right) + gap + width(&tag));
-        // With nothing else to say, how to see the keys, as fits.
-        if cs.is_empty() && self.hint && !self.typing {
-            let dim = Style {
-                dim: true,
-                ..Style::default()
-            };
-            if let Some(v) = self
-                .help_hints()
-                .into_iter()
-                .map(|v| cells(&v, &dim))
+        // With nothing else to say: while writing, how to finish; else,
+        // when a hint is due, how to see the keys; as fits.
+        let hints = if self.edit.is_some() {
+            self.writing_hints()
+        } else if self.hint {
+            self.help_hints()
+        } else {
+            Vec::new()
+        };
+        if cs.is_empty()
+            && !self.typing
+            && let Some(v) = hints
+                .iter()
+                .map(|v| crate::layout::hint_cells(v, &Style::default()))
                 .find(|v| width(v) <= left)
-            {
-                cs = v;
-            }
+        {
+            cs = v;
         }
         if self.typing {
             // Keep the end of a long query, where the cursor is, in view.
@@ -2864,6 +2867,7 @@ impl Pager {
             (to.mode == 1, &st.mode_normal),
             (to.mode == 2, &st.mode_insert),
             (to.mode == 3, &st.mode_visual),
+            (to.key, &st.key),
         ] {
             if on {
                 paint.sgr(b, bg);
@@ -4064,48 +4068,59 @@ impl Pager {
     /// How to see the keys, longest first, as the help key is bound.
     fn help_hints(&self) -> Vec<String> {
         self.keys.edit.first(Act::Help).map_or_else(Vec::new, |k| {
-            vec![format!("{k} shows the keys"), format!("{k} keys")]
+            let k = crate::layout::key(&k);
+            vec![format!("{k} all keys"), format!("{k} keys")]
         })
     }
 
+    /// While writing an annotation, how to finish it, and how to start a
+    /// line; longest first.
+    fn writing_hints(&self) -> Vec<String> {
+        let k = |a| self.keys.edit.first(a).map(|k| crate::layout::key(&k));
+        let (Some(save), line) = (k(Act::Save), k(Act::Newline)) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(l) = line {
+            out.push(format!("{save} keep · {l} new line"));
+        }
+        out.push(format!("{save} keep"));
+        out
+    }
+
     /// The hint in an empty band, with the keys in force: the longest that
-    /// fits in `w` cells, dropping the least needed first, Enter, which
-    /// shows itself, then Esc, and keeping the help key, which tells it all.
+    /// fits in `w` cells, dropping words, then a new line, which shows
+    /// itself, then the help key, and keeping how to finish.
     fn edit_hint(&self, w: usize) -> String {
-        let k = |a| self.keys.edit.first(a);
+        let k = |a| self.keys.edit.first(a).map(|k| crate::layout::key(&k));
         let (save, line, help) = (k(Act::Save), k(Act::Newline), k(Act::Help));
-        let mut long = Vec::new();
-        let mut short = Vec::new();
-        if let Some(s) = &save {
-            long.push(format!("{s} keeps it"));
-        }
-        if let Some(l) = &line {
-            long.push(format!("{l} starts a line"));
-            short.push(format!("{l}: new line"));
-        }
-        if let Some(h) = &help {
-            long.push(format!("{h} shows the keys"));
-        }
-        let mut tries = vec![format!(" Your annotation. {}.", long.join(", "))];
-        if let Some(s) = &save {
-            short.insert(0, format!("{s} keeps it"));
-        }
-        if let Some(h) = &help {
-            short.push(format!("{h}: keys"));
-        }
-        tries.push(format!(" {}", short.join(" · ")));
-        let mut tiny: Vec<String> = Vec::new();
-        if let Some(s) = &save {
-            tiny.push(format!("{s} keeps"));
-        }
-        if let Some(h) = &help {
-            tiny.push(format!("{h} keys"));
-        }
-        tries.push(format!(" {}", tiny.join(" · ")));
-        if let Some(h) = &help {
-            tries.push(format!(" {h} keys"));
-        }
-        let fits = |t: &String| width(&cells(t, &Style::default())) <= w;
+        let tries: Vec<Vec<Option<String>>> = vec![
+            vec![
+                save.as_ref().map(|s| format!("{s} keep")),
+                line.as_ref().map(|l| format!("{l} new line")),
+                help.as_ref().map(|h| format!("{h} all keys")),
+            ],
+            vec![
+                save.as_ref().map(|s| format!("{s} keep")),
+                line.as_ref().map(|l| format!("{l} new line")),
+                help.as_ref().map(|h| format!("{h} keys")),
+            ],
+            vec![
+                save.as_ref().map(|s| format!("{s} keep")),
+                help.as_ref().map(|h| format!("{h} keys")),
+            ],
+            vec![save.as_ref().map(|s| format!("{s} keep"))],
+        ];
+        let tries: Vec<String> = tries
+            .into_iter()
+            .map(|t| {
+                format!(
+                    " {}",
+                    t.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+                )
+            })
+            .collect();
+        let fits = |t: &String| width(&crate::layout::hint_cells(t, &Style::default())) <= w;
         tries
             .iter()
             .find(|t| fits(t))
@@ -5679,19 +5694,22 @@ impl Pager {
             dim: true,
             ..Style::default()
         };
-        let back = self
-            .keys
-            .page
-            .first(Act::View)
-            .map(|k| format!("click or {k}: back"));
-        let back = back.as_deref().unwrap_or("click: back");
+        use crate::layout::key;
+        let back = match self.keys.page.first(Act::View) {
+            Some(k) => format!("{} or {} back", key("click"), key(&k)),
+            None => format!("{} back", key("click")),
+        };
+        let zoom = format!("{} {} zoom", key("+"), key("-"));
         let fits = cols <= vc && rows <= vr;
-        let text = if !self.message.is_empty() {
-            self.message.clone()
-        } else if fits {
-            format!("{back} · + - zoom · y copies")
+        let mut cs = if !self.message.is_empty() {
+            cells(&self.message, &dim)
         } else {
-            format!("{back} · + - zoom · drag or hjkl: move · y copies")
+            let mut parts = vec![back, zoom];
+            if !fits {
+                parts.push(format!("{} or {} move", key("drag"), key("hjkl")));
+            }
+            parts.push(format!("{} copy", key("y")));
+            crate::layout::hint_cells(&parts.join(" · "), &Style::default())
         };
         let mut parts = Vec::new();
         if (v.level - 1.0).abs() > 0.005 {
@@ -5704,7 +5722,6 @@ impl Pager {
             parts.push((format!("↕ {g}"), Mark::Gauge));
         }
         let right = self.boxes(parts);
-        let mut cs = cells(&text, &dim);
         let room = self.cols;
         while width(&cs) + width(&right) + 2 > room && !cs.is_empty() {
             cs.pop();
@@ -6198,6 +6215,58 @@ mod tests {
         );
     }
 
+    /// Terminal output without its escape sequences.
+    fn unstyled(s: &str) -> String {
+        let mut out = String::new();
+        let mut it = s.chars().peekable();
+        while let Some(c) = it.next() {
+            if c == '\x1b' && it.peek() == Some(&'[') {
+                it.next();
+                for c in it.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn writing_shows_how_to_finish() {
+        let mut p = pager(0, vec![]);
+        p.src = "Ship the parser first.\n".into();
+        (p.rows, p.cols) = (10, 60);
+        let mut b = Vec::new();
+        p.relayout(&mut b);
+        p.message.clear();
+        p.hint = false;
+        let bottom = |p: &Pager| {
+            let mut out = Vec::new();
+            p.draw_bottom(&mut out);
+            unstyled(&String::from_utf8_lossy(&out))
+        };
+        assert!(!bottom(&p).contains("keep"));
+        p.go((0, 9));
+        p.key(press("a"), &mut b);
+        p.message.clear();
+        assert!(
+            bottom(&p).contains("Enter keep · shift-Enter new line"),
+            "{}",
+            bottom(&p)
+        );
+        p.key(press("x"), &mut b);
+        assert!(
+            bottom(&p).contains("Enter keep"),
+            "still, with text written"
+        );
+        p.key(press("Enter"), &mut b);
+        p.message.clear();
+        assert!(!bottom(&p).contains("keep"), "gone with insert mode");
+    }
+
     /// A picture the viewer can show, rendered 3000 x 1500 at 3x.
     fn zoomable(line: usize, rows: usize, id: u32) -> Placed {
         Placed {
@@ -6257,8 +6326,10 @@ mod tests {
         b.clear();
         p.draw(&mut b);
         let s = String::from_utf8_lossy(&b).into_owned();
+        let s = unstyled(&s);
         assert!(
-            s.contains("click or alt-z: back") || s.contains("click or opt-z: back"),
+            s.contains("click or alt-z back · + - zoom · drag or hjkl move · y copy")
+                || s.contains("click or opt-z back · + - zoom · drag or hjkl move · y copy"),
             "{s:?}"
         );
         p.handle_key(press("z"), &mut b);
@@ -7081,7 +7152,7 @@ mod tests {
         assert!(!p.message.is_empty() && !bottom(&p).contains("/ shows"));
         p.message.clear();
         let k = p.keys.edit.first(Act::Help).unwrap();
-        assert!(bottom(&p).contains(&format!("{k} shows the keys")));
+        assert!(unstyled(&bottom(&p)).contains(&format!("{k} all keys")));
         assert!(!p.key(press("j"), &mut b) && !bottom(&p).contains(&k));
         assert!(!p.key(press("z"), &mut b) && bottom(&p).contains(&k));
         assert!(!p.key(press("k"), &mut b) && !bottom(&p).contains(&k));
@@ -7091,19 +7162,22 @@ mod tests {
         // Narrow, shorter.
         p.hint = true;
         p.cols = 16;
-        assert!(bottom(&p).contains(&format!("{k} keys")));
-        // While writing, the band's hint shortens to fit, keeping the help key.
+        assert!(unstyled(&bottom(&p)).contains(&format!("{k} keys")));
+        // While writing, the band's hint shortens to fit: words first, then
+        // the new line, then the help key, keeping how to finish.
         for (w, want) in [
-            (
-                120,
-                " Your annotation. Enter keeps it, shift-Enter starts a line, alt-/ shows the keys.",
-            ),
-            (60, " Enter keeps it · shift-Enter: new line · alt-/: keys"),
-            (30, " Enter keeps · alt-/ keys"),
-            (16, " alt-/ keys"),
+            (120, " Enter keep · shift-Enter new line · alt-/ all keys"),
+            (48, " Enter keep · shift-Enter new line · alt-/ keys"),
+            (30, " Enter keep · alt-/ keys"),
+            (16, " Enter keep"),
         ] {
-            assert_eq!(p.edit_hint(w), want.replace("alt-/", &k), "{w}");
+            let got = p.edit_hint(w).replace(['\u{1}', '\u{2}'], "");
+            assert_eq!(got, want.replace("alt-/", &k), "{w}");
         }
+        // Keys stand out from the words around them.
+        let hint = crate::layout::hint_cells(&p.edit_hint(16), &Style::default());
+        assert!(hint.iter().any(|c| c.s == "E" && c.st.key && !c.st.dim));
+        assert!(hint.iter().any(|c| c.s == "k" && c.st.dim && !c.st.key));
         // The cursor: a block to move with, a bar to write with.
         p.cols = 80;
         p.relayout(&mut b);
@@ -7233,7 +7307,7 @@ mod tests {
             "a band under the line"
         );
         assert!(
-            p.doc.lines[ship + 1].plain().contains("Enter keeps"),
+            p.doc.lines[ship + 1].plain().contains("Enter keep"),
             "with a hint: {}",
             p.doc.lines[ship + 1].plain()
         );

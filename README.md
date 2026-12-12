@@ -326,8 +326,10 @@ read on your terminal's background, keeping its hue: the pastels stay as they
 are on a dark theme and deepen on a light one. The cursor
 is a block to move and select with, and a bar to write with: an annotation
 or a search. With nothing else to say, at the start and after a key that does
-nothing, the bottom line says `alt-/` shows the keys, until the next key; an
-empty annotation says the same, after how to keep it, shortened to fit.
+nothing, the bottom line says `alt-/` shows all keys, until the next key.
+While you write an annotation it says how to keep it and how to start a line,
+and an empty annotation says the same, shortened to fit. In hints, keys are
+bold among dim words, as `[styles]` sets `key`.
 Before the status, the keys of a command
 not finished yet show, as vim's showcmd; the status says, quietly and only
 when there is something to say, from all files to this one: how many are

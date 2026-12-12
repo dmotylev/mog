@@ -53,6 +53,8 @@ pub struct Style {
     pub mode: u8,
     /// Text of the comment being written.
     pub editing: bool,
+    /// A key named in a hint, in the key style, among dim words.
+    pub key: bool,
     /// A background with this percent of the text colour mixed in, for
     /// the boxes of the status line and the rows of tables.
     pub shade: u8,
@@ -315,6 +317,29 @@ pub fn clean(s: &str) -> String {
         .chars()
         .filter(|&c| !(c < '\u{20}' || ('\u{7f}'..'\u{a0}').contains(&c)))
         .collect()
+}
+
+/// A key in a hint, for `hint_cells`.
+pub fn key(k: &str) -> String {
+    format!("\u{1}{k}\u{2}")
+}
+
+/// A hint's cells: what `key` marks in the key style, the words around it
+/// dim, both over `st`.
+pub fn hint_cells(s: &str, st: &Style) -> Vec<Cell> {
+    let dim = Style {
+        dim: true,
+        ..st.clone()
+    };
+    let key = Style {
+        key: true,
+        ..st.clone()
+    };
+    let mut out = Vec::new();
+    for (i, part) in s.split(['\u{1}', '\u{2}']).enumerate() {
+        out.extend(cells(part, if i % 2 == 1 { &key } else { &dim }));
+    }
+    out
 }
 
 pub fn cells(s: &str, st: &Style) -> Vec<Cell> {
