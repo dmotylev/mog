@@ -641,19 +641,22 @@ pub fn insert(f: &mut Frag, bands: Vec<(usize, Vec<Line>)>) -> (Vec<usize>, Vec<
 }
 
 /// The text pasted into the agent's pane for one file's notes, each with
-/// the source lines it is about.
+/// the source lines it is about. Where comes first and a blank line ends
+/// the quote: in Markdown, as agents such as Codex render it, a line right
+/// after a quote is still part of it.
 pub fn prompt(file: &str, notes: &[(&Note, Option<(usize, usize)>)]) -> String {
     let mut out = format!("Annotations on {file}:\n");
     for (n, lines) in notes {
         out.push('\n');
+        match lines {
+            Some((a, b)) if a == b => out.push_str(&format!("Line {a}:\n")),
+            Some((a, b)) => out.push_str(&format!("Lines {a}–{b}:\n")),
+            None => out.push_str("No longer in the file:\n"),
+        }
         for l in n.quote.lines() {
             out.push_str(&format!("> {}\n", l.replace('\t', " | ")));
         }
-        match lines {
-            Some((a, b)) if a == b => out.push_str(&format!("(line {a})\n")),
-            Some((a, b)) => out.push_str(&format!("(lines {a}–{b})\n")),
-            None => out.push_str("(no longer in the file)\n"),
-        }
+        out.push('\n');
         out.push_str(n.text.trim_end());
         out.push('\n');
     }
@@ -831,8 +834,8 @@ mod tests {
         let p = prompt("/p/plan.md", &[(&a, Some((3, 4))), (&b, None)]);
         assert_eq!(
             p,
-            "Annotations on /p/plan.md:\n\n> Ship it\n> now\n(lines 3–4)\nwhy?\n\n\
-             > x | y\n(no longer in the file)\nwhy?\n"
+            "Annotations on /p/plan.md:\n\nLines 3–4:\n> Ship it\n> now\n\nwhy?\n\n\
+             No longer in the file:\n> x | y\n\nwhy?\n"
         );
     }
 
