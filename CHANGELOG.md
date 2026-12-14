@@ -3,6 +3,22 @@
 What changed in each release, newest first. A release's section here is the
 top of its notes on GitHub.
 
+## 0.13.2 — 2026-12-14
+
+### Fixed
+
+- Annotations pasted into an agent that renders Markdown, such as Codex, no
+  longer show the line number and the annotation inside the quoted passage.
+  Each now says where first, then quotes the passage, then gives the
+  annotation after a blank line:
+
+  ```text
+  Line 5:
+  > the quoted passage
+
+  the annotation
+  ```
+
 ## 0.13.1 — 2026-12-12
 
 ### Changed
