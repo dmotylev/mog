@@ -67,15 +67,16 @@ prompt. They arrive as:
 ```text
 Annotations on /path/to/doc.md:
 
+Lines 12–13:
 > the quoted passage
-(lines 12–13)
+
 the user's annotation
 ```
 
 Treat each as feedback on that passage of the file: answer it or change
 the file, as the annotation asks. A file the user reviewed with nothing to
 say arrives as `Reviewed /path/to/doc.md: no annotations.` The line numbers are in the Markdown
-source. "(no longer in the file)" means the text changed after the annotation
+source. "No longer in the file:" means the text changed after the annotation
 was made.
 
 ## Revising a document
