@@ -62,6 +62,12 @@ struct Cli {
     #[arg(long, value_name = "WHERE", num_args = 0..=1, require_equals = true, default_missing_value = "right")]
     pane: Option<Pane>,
 
+    /// With --pane, the Rex session to open in, for an agent that does not
+    /// know its own pane ($REX_BLOCK unset or closed) when several sessions
+    /// are open; $REX_SESSION works too
+    #[arg(long, value_name = "NAME")]
+    session: Option<String>,
+
     /// With --pane, the new pane's share of the split, in percent: its
     /// width beside, its height above or below [default: 50]
     #[arg(long, value_name = "PCT", value_parser = clap::value_parser!(u8).range(10..=90))]
@@ -163,6 +169,18 @@ fn main() -> ExitCode {
     // Before any thread starts, and so no program mog runs gets it.
     let token = resume::take_token();
     let cli = Cli::parse();
+    // Also before any thread starts: it may set REX_BLOCK.
+    if cli.pane.is_some_and(|p| p != Pane::Off) || cli.list || cli.close {
+        for (key, value) in own_pane() {
+            // SAFETY: no other thread runs yet.
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
     let resuming = cli.resume.clone().filter(|_| !cli.check);
     match run(cli, token) {
         Ok(()) => ExitCode::SUCCESS,
@@ -525,7 +543,7 @@ fn open_pane(
             review: cli.review,
             list: false,
         };
-        if let Some(block) = reuse_pane(&req) {
+        if let Some(block) = reuse_pane(&req, session(cli).as_deref()) {
             let _ = rex(&["block".into(), "focus".into(), block.clone().into()]);
             eprintln!("mog: showing {name} in the mog pane already open in this tab");
             println!("{block}");
@@ -592,16 +610,114 @@ fn pass_on(cli: &Cli) -> Vec<OsString> {
     args
 }
 
-/// Mog panes in the current Rex tab, the newest first, that take files.
-/// REX_BLOCK names the tab, unless it is stale, as in an agent session
-/// that outlived its pane; then the active tab is used.
-fn tab_panes() -> Vec<String> {
+/// Where an agent's REX_BLOCK and REX_SESSION are stale, as when its
+/// commands run under a process started in a pane long closed (Codex can
+/// do this), the pane it runs in, found as the one whose program works in
+/// this directory. Gives the variables to change: REX_BLOCK set to that
+/// pane, a stale REX_SESSION removed. Nothing when REX_BLOCK is a live
+/// pane, or outside Rex.
+fn own_pane() -> Vec<(&'static str, Option<String>)> {
+    let in_rex = ["REX_BLOCK", "REX_SESSION", "REX_SERVER"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some());
+    if !in_rex {
+        return Vec::new();
+    }
     let json = |args: &[&str]| -> Option<serde_json::Value> {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
         let out = rex(&args).ok().filter(|o| o.status.success())?;
         serde_json::from_slice(&out.stdout).ok()
     };
-    let Some(listed) = json(&["block", "ls", "--json"]) else {
+    // Rex lists panes one session at a time.
+    let Some(sessions) = json(&["session", "ls", "--json"]) else {
+        return Vec::new();
+    };
+    let sessions = sessions["sessions"].as_array().cloned().unwrap_or_default();
+    let blocks: Vec<String> = sessions
+        .iter()
+        .filter_map(|x| x["session_id"].as_str())
+        .filter_map(|id| json(&["block", "ls", "--json", "-s", id]))
+        .flat_map(|v| v["blocks"].as_array().cloned().unwrap_or_default())
+        .filter_map(|b| b["block_id"].as_str().map(str::to_owned))
+        .collect();
+    let me = std::env::var("REX_BLOCK").ok();
+    if blocks.is_empty() || me.as_ref().is_some_and(|m| blocks.contains(m)) {
+        return Vec::new();
+    }
+    let mut changes = Vec::new();
+    if let Ok(s) = std::env::var("REX_SESSION") {
+        let live = sessions.iter().any(|x| {
+            x["session_id"].as_str() == Some(s.as_str()) || x["label"].as_str() == Some(s.as_str())
+        });
+        if !live {
+            changes.push(("REX_SESSION", None));
+        }
+    }
+    let Ok(here) = std::env::current_dir() else {
+        return changes;
+    };
+    let here = here.canonicalize().unwrap_or(here);
+    let (here, json) = (&here, &json);
+    // Each pane's foreground program and where it works, asked in parallel.
+    let found: Vec<(String, String)> = std::thread::scope(|sc| {
+        let asks: Vec<_> = blocks
+            .iter()
+            .map(|id| {
+                sc.spawn(move || {
+                    let v = json(&["block", "call", "-b", id, "process"])?;
+                    let fg = &v["foreground"];
+                    let cwd = PathBuf::from(fg["cwd"].as_str()?);
+                    let cwd = cwd.canonicalize().unwrap_or(cwd);
+                    let name = fg["name"].as_str()?.to_owned();
+                    (&cwd == here && name != "mog").then(|| (id.clone(), name))
+                })
+            })
+            .collect();
+        asks.into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    });
+    if let Some(id) = own_pick(&found) {
+        changes.push(("REX_BLOCK", Some(id)));
+    }
+    changes
+}
+
+/// Of the panes working in this directory, by ID and foreground program,
+/// the one an agent runs in: only when it is the only one. With two, mog
+/// cannot tell, and a wrong guess would open the file, and later paste the
+/// annotations, in the wrong place.
+fn own_pick(found: &[(String, String)]) -> Option<String> {
+    match found {
+        [only] => Some(only.0.clone()),
+        _ => None,
+    }
+}
+
+/// The Rex session asked for, by --session or REX_SESSION.
+fn session(cli: &Cli) -> Option<String> {
+    cli.session
+        .clone()
+        .or_else(|| std::env::var("REX_SESSION").ok())
+        .filter(|s| !s.is_empty())
+}
+
+/// Mog panes in the current Rex tab, the newest first, that take files.
+/// REX_BLOCK names the tab, unless it is stale, as in an agent session
+/// that outlived its pane; then the active tab of `session`, or of the
+/// only session, is used.
+fn tab_panes(session: Option<&str>) -> Vec<String> {
+    let json = |args: &[&str]| -> Option<serde_json::Value> {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let out = rex(&args).ok().filter(|o| o.status.success())?;
+        serde_json::from_slice(&out.stdout).ok()
+    };
+    // With several sessions, Rex lists one: the pane's, or the one asked for.
+    let mut ls = vec!["block", "ls", "--json"];
+    if let Some(s) = session.filter(|_| std::env::var_os("REX_BLOCK").is_none()) {
+        ls.extend(["-s", s]);
+    }
+    let Some(listed) = json(&ls) else {
         return Vec::new();
     };
     let blocks = listed["blocks"].as_array().cloned().unwrap_or_default();
@@ -611,8 +727,13 @@ fn tab_panes() -> Vec<String> {
         .find(|b| b["block_id"].as_str() == me.as_deref())
     {
         Some(b) => b["window_id"].as_str().map(str::to_owned),
-        None => json(&["session", "inspect", "--json"])
-            .and_then(|s| s["active_window_id"].as_str().map(str::to_owned)),
+        None => {
+            let mut args = vec!["session", "inspect", "--json"];
+            if let Some(s) = session {
+                args.extend(["-s", s]);
+            }
+            json(&args).and_then(|s| s["active_window_id"].as_str().map(str::to_owned))
+        }
     };
     let Some(window) = window else {
         return Vec::new();
@@ -630,8 +751,8 @@ fn tab_panes() -> Vec<String> {
 }
 
 /// Hands `req` to a mog pane in the current Rex tab and returns its ID.
-fn reuse_pane(req: &ipc::Open) -> Option<String> {
-    tab_panes().into_iter().find(|id| ipc::send(id, req))
+fn reuse_pane(req: &ipc::Open, session: Option<&str>) -> Option<String> {
+    tab_panes(session).into_iter().find(|id| ipc::send(id, req))
 }
 
 /// `mog --list`: the files open in the mog panes of this tab.
@@ -639,7 +760,7 @@ fn list_files(json: bool) -> Result<(), String> {
     if std::env::var_os("REX_BLOCK").is_none() {
         return Err("--list only works inside Rex".into());
     }
-    let files: Vec<ipc::Listed> = tab_panes()
+    let files: Vec<ipc::Listed> = tab_panes(None)
         .iter()
         .filter_map(|id| ipc::list(id))
         .flatten()
@@ -707,7 +828,7 @@ fn close_file(cli: &Cli) -> Result<(), String> {
         review: false,
         list: false,
     };
-    let closed = tab_panes()
+    let closed = tab_panes(None)
         .into_iter()
         .filter(|id| ipc::send(id, &req))
         .count();
@@ -759,6 +880,32 @@ fn stale_block(err: &str) -> bool {
     err.contains("block target") && err.contains("not found")
 }
 
+/// What to do when Rex cannot tell where to open the pane: mog runs
+/// outside any pane it can name, as an agent in the background may, and
+/// several sessions are open.
+fn which_session() -> String {
+    let names: Vec<String> = rex(&["session".into(), "ls".into(), "--json".into()])
+        .ok()
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| {
+            v["sessions"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|s| s["label"].as_str().map(str::to_owned))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    let mut msg = "this program's Rex pane is unknown ($REX_BLOCK is unset or names a \
+                   closed pane) and several Rex sessions are open, so mog cannot tell \
+                   where to open the pane. Rerun with --session NAME, the session the \
+                   user works in with you"
+        .to_string();
+    if !names.is_empty() {
+        msg.push_str(&format!("; open sessions: {}", names.join(", ")));
+    }
+    msg
+}
+
 /// rex's first error line, with advice when a sandbox keeps it from the
 /// Rex server.
 fn rex_error(err: &str) -> String {
@@ -800,6 +947,12 @@ fn spawn_pane(
         if let Some(block) = std::env::var_os("REX_BLOCK") {
             args.extend(["--block".into(), block]);
         }
+    }
+    let session = session(cli);
+    if std::env::var_os("REX_BLOCK").is_none()
+        && let Some(s) = &session
+    {
+        args.extend(["--session".into(), s.into()]);
     }
     if std::env::var_os("MOG_LOG").is_some() {
         args.extend(["--env".into(), "MOG_LOG".into()]);
@@ -855,10 +1008,17 @@ fn spawn_pane(
         && let Some(i) = args.iter().position(|a| a == "--block")
     {
         args.drain(i..i + 2);
+        if let Some(s) = &session {
+            args.splice(i..i, ["--session".into(), s.into()]);
+        }
         out = rex(&args)?;
     }
     if !out.status.success() {
-        return Err(rex_error(&String::from_utf8_lossy(&out.stderr)));
+        let err = String::from_utf8_lossy(&out.stderr);
+        if err.contains("ambiguous") && session.is_none() {
+            return Err(which_session());
+        }
+        return Err(rex_error(&err));
     }
     let created: serde_json::Value =
         serde_json::from_slice(&out.stdout).map_err(|e| format!("rex: {e}"))?;
@@ -1048,6 +1208,11 @@ mod rex_tests {
     #[test]
     fn rex_errors() {
         assert!(stale_block("Error: block target \"block:01\" not found"));
+        let pane = |id: &str, name: &str| (id.to_string(), name.to_string());
+        assert_eq!(own_pick(&[pane("a", "fish")]).as_deref(), Some("a"));
+        assert_eq!(own_pick(&[pane("a", "fish"), pane("b", "codex")]), None);
+        assert_eq!(own_pick(&[pane("a", "claude"), pane("b", "codex")]), None);
+        assert_eq!(own_pick(&[]), None);
         assert!(!stale_block("Error: session not found"));
         let sandbox = "Error: REX_SERVER: connecting to Rex server unix://x: dial unix x: connect: operation not permitted";
         assert!(rex_error(sandbox).starts_with("cannot reach the Rex server; a sandbox"));
