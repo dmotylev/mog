@@ -3,6 +3,21 @@
 What changed in each release, newest first. A release's section here is the
 top of its notes on GitHub.
 
+## 0.13.3 — 2026-12-15
+
+### Fixed
+
+- `mog --pane` works for an agent whose commands carry the Rex pane and
+  session of a pane closed long ago, as Codex's can after `/rename`. mog
+  opens beside the one pane whose program works in its folder. When it
+  cannot tell, as with two agents in one folder, it does not guess: it says
+  to rerun with `--session NAME` and lists the open sessions.
+
+### Added
+
+- `--session NAME` opens the pane in that Rex session; `REX_SESSION` works
+  too.
+
 ## 0.13.2 — 2026-12-14
 
 ### Fixed
