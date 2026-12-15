@@ -4751,7 +4751,12 @@ impl Pager {
         if self.edit.is_some() {
             return;
         }
-        let Some(batch) = (if back { &mut self.deleted } else { &mut self.restored }).pop() else {
+        let Some(batch) = (if back {
+            &mut self.deleted
+        } else {
+            &mut self.restored
+        })
+        .pop() else {
             self.message = if back {
                 "no deleted annotations to bring back".into()
             } else {

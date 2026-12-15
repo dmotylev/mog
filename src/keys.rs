@@ -247,7 +247,11 @@ pub const PAGE: Table = &[
         Act::DeleteAllNotes,
         "delete all annotations, of every file",
     ),
-    (&["u"], Act::UndoDelete, "bring back the annotations deleted last"),
+    (
+        &["u"],
+        Act::UndoDelete,
+        "bring back the annotations deleted last",
+    ),
     (&["Ctrl+r"], Act::RedoDelete, "delete them again"),
     (&["?", "F1", "Alt+/"], Act::Help, "show this help"),
     (
