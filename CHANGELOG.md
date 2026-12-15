@@ -3,6 +3,18 @@
 What changed in each release, newest first. A release's section here is the
 top of its notes on GitHub.
 
+## 0.13.4 — 2026-12-15
+
+### Added
+
+- `Y` copies all annotations, of every file, to the clipboard, as they
+  would be pasted, for when there is no agent's pane to paste them into.
+  They stay, to send or copy again.
+- `D` deletes this file's annotations and `ctrl-shift-d` those of every
+  file. `u` brings back the annotations deleted last, including one left
+  empty on its band, and `ctrl-r` deletes them again. On a band, `D` and `u`
+  still edit the annotation's text, as in vim.
+
 ## 0.13.3 — 2026-12-15
 
 ### Fixed
