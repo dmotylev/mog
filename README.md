@@ -205,7 +205,7 @@ only if Rex does not use the combination itself.
 
 | Mode | Actions |
 | --- | --- |
-| `page` | `down` `up` `left` `right` `visual` `visual-line` `yank` `select-match` `word` `word-back` `word-end` `big-word` `big-word-back` `big-word-end` `line-start` `first-char` `line-end` `paragraph` `paragraph-back` `find` `find-back` `till` `till-back` `find-again` `find-again-back` `scroll-down` `scroll-up` `half-down` `half-up` `page-down` `page-up` `top` `bottom` `search` `next-match` `prev-match` `clear` `source` `view` `centre` `reload` `redraw` `list-files` `prev-file` `next-file` `close-file` `pop-out` `annotate` `toggle-annotations` `send-annotations` `reviewed` `next-change` `prev-change` `toggle-changes` `flip-pictures` `mark-read` `help` `quit` `send-and-quit` `quit-now` |
+| `page` | `down` `up` `left` `right` `visual` `visual-line` `yank` `select-match` `word` `word-back` `word-end` `big-word` `big-word-back` `big-word-end` `line-start` `first-char` `line-end` `paragraph` `paragraph-back` `find` `find-back` `till` `till-back` `find-again` `find-again-back` `scroll-down` `scroll-up` `half-down` `half-up` `page-down` `page-up` `top` `bottom` `search` `next-match` `prev-match` `clear` `source` `view` `centre` `reload` `redraw` `list-files` `prev-file` `next-file` `close-file` `pop-out` `annotate` `toggle-annotations` `send-annotations` `copy-annotations` `delete-annotations` `delete-all-annotations` `undo-delete` `redo-delete` `reviewed` `next-change` `prev-change` `toggle-changes` `flip-pictures` `mark-read` `help` `quit` `send-and-quit` `quit-now` |
 | `list` | `down` `up` `next` `prev` `top` `bottom` `show` `close-file` `pop-out` `back` |
 | `band` | `insert` `append` `insert-start` `append-end` `open-below` `open-above` `delete-char` `delete-char-back` `replace` `delete` `change` `delete-to-end` `change-to-end` `put` `put-before` `undo` `redo` |
 | `edit` | `save` `newline` `left` `right` `word-back` `word` `up` `down` `line-start` `line-end` `delete-back` `delete-forward` `delete-word-back` `delete-line-start` `delete-line-end` |
@@ -292,7 +292,7 @@ clipboard alone.
 Each annotation is numbered, down the page: the number is in front of the
 text and at the start of its band, so you can tell bands apart. The text
 of the annotation you are writing stands out in the colours of the current
-search match. An annotation left empty is deleted.
+search match. An annotation left empty is deleted; `u` brings it back.
 
 | Key | Action |
 | --- | --- |
@@ -300,13 +300,23 @@ search match. An annotation left empty is deleted.
 | `ctrl-a` | Show or hide the annotation bands |
 | `ctrl-shift-s` | Paste all annotations, of every file, into the agent's pane |
 | `ctrl-s` | Done reviewing this file: paste its annotations, or say there are none |
+| `Y` | Copy all annotations, of every file, to the clipboard, as they would be pasted |
+| `D` | Delete this file's annotations |
+| `ctrl-shift-d` | Delete all annotations, of every file |
+| `u` | Bring back the annotations deleted last |
+| `ctrl-r` | Delete them again |
 
 `ctrl-shift-s` pastes each file's annotations into the Rex pane that showed you the
 file, without pressing Enter there, so you can add to it before sending.
 Each annotation comes with the text it is about and its line numbers in the
 file. mog then forgets them. Annotations stay with their text when the file
 changes, and show in the Markdown source view (`s`) too. An annotation whose
-text is gone is still sent, marked as such.
+text is gone is still sent, marked as such. Where there is no agent's pane
+to paste into, as in a mog you started yourself, `Y` copies them
+instead (OSC 52), to paste wherever you like; they stay, to copy or send
+again, or to delete with `D` or `ctrl-shift-d` once pasted. On an
+annotation's band, `D` and `u` edit its text, as in vim; off it, they act
+on annotations. Annotations sent cannot be brought back.
 
 An agent that wants your feedback, not just to show you something, opens
 the file with `--review`. The file list marks it `review` until you

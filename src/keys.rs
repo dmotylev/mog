@@ -59,6 +59,11 @@ pub enum Act {
     Notes,
     Send,
     Reviewed,
+    CopyNotes,
+    DeleteNotes,
+    DeleteAllNotes,
+    UndoDelete,
+    RedoDelete,
     NextChange,
     PrevChange,
     Changes,
@@ -231,6 +236,19 @@ pub const PAGE: Table = &[
         Act::Send,
         "paste all annotations, of every file, into the agent's pane",
     ),
+    (
+        &["Y"],
+        Act::CopyNotes,
+        "copy all annotations, of every file, to the clipboard, as they would be pasted",
+    ),
+    (&["D"], Act::DeleteNotes, "delete this file's annotations"),
+    (
+        &["Ctrl+D"],
+        Act::DeleteAllNotes,
+        "delete all annotations, of every file",
+    ),
+    (&["u"], Act::UndoDelete, "bring back the annotations deleted last"),
+    (&["Ctrl+r"], Act::RedoDelete, "delete them again"),
     (&["?", "F1", "Alt+/"], Act::Help, "show this help"),
     (
         &["q"],
@@ -423,6 +441,11 @@ const NAMES: &[(&str, Act)] = &[
     ("annotate", Act::Annotate),
     ("toggle-annotations", Act::Notes),
     ("send-annotations", Act::Send),
+    ("copy-annotations", Act::CopyNotes),
+    ("delete-annotations", Act::DeleteNotes),
+    ("delete-all-annotations", Act::DeleteAllNotes),
+    ("undo-delete", Act::UndoDelete),
+    ("redo-delete", Act::RedoDelete),
     // Their names before 0.7, still read.
     ("comment", Act::Annotate),
     ("toggle-comments", Act::Notes),
@@ -705,7 +728,8 @@ pub fn section(act: Act) -> usize {
         Source | View | Centre => 2,
         List | PrevFile | NextFile | Close | Pop => 3,
         NextChange | PrevChange | Changes | Flip | MarkRead => 4,
-        Annotate | Notes | Send | Reviewed => 5,
+        Annotate | Notes | Send | Reviewed | CopyNotes | DeleteNotes | DeleteAllNotes
+        | UndoDelete | RedoDelete => 5,
         _ => 6,
     }
 }
@@ -782,6 +806,11 @@ mod tests {
         assert_eq!(dispatch(m, press("^")), Some(Act::FirstChar));
         assert_eq!(dispatch(m, press("Ctrl+s")), Some(Act::Reviewed));
         assert_eq!(dispatch(m, press("Ctrl+S")), Some(Act::Send));
+        assert_eq!(dispatch(m, press("Y")), Some(Act::CopyNotes));
+        assert_eq!(dispatch(m, press("D")), Some(Act::DeleteNotes));
+        assert_eq!(dispatch(m, press("Ctrl+D")), Some(Act::DeleteAllNotes));
+        assert_eq!(dispatch(m, press("u")), Some(Act::UndoDelete));
+        assert_eq!(dispatch(m, press("Ctrl+r")), Some(Act::RedoDelete));
         assert_eq!(dispatch(m, press("Alt+s")), Some(Act::MarkRead));
         assert!(help(&k.page).contains(&("gg Home".into(), "go to the start")));
         assert_eq!(k.page.first(Act::Annotate).as_deref(), Some("a"));

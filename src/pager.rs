@@ -198,6 +198,10 @@ enum Mark {
 /// the cursor was.
 type Undo = (Vec<(String, usize)>, Vec<(String, usize)>);
 
+/// Annotations deleted together: each file's, by its path and name, with
+/// where each one was in its list.
+type Deleted = Vec<((Option<PathBuf>, String), Vec<(usize, Note)>)>;
+
 /// An operator, d, c or y, waiting for what it acts on: where the cursor
 /// was, and after i or a, whether a text object is inner.
 #[derive(Clone, Copy, Debug)]
@@ -526,6 +530,9 @@ pub struct Pager {
     register: (String, bool),
     /// Each note's earlier and undone texts, with where the cursor was.
     undo: HashMap<usize, Undo>,
+    /// Annotations deleted, for u, and those brought back, for ctrl-r.
+    deleted: Vec<Deleted>,
+    restored: Vec<Deleted>,
     dragging: bool,
     /// Table cells picked by a double or triple click.
     block: Option<Picked>,
@@ -695,6 +702,8 @@ impl Pager {
             last_motion: None,
             register: (String::new(), false),
             undo: HashMap::new(),
+            deleted: Vec::new(),
+            restored: Vec::new(),
             dragging: false,
             block: None,
             clicks: None,
@@ -3845,6 +3854,11 @@ impl Pager {
             }
             Act::Notes => self.toggle_notes(),
             Act::Send => self.send_notes(None),
+            Act::CopyNotes => self.copy_notes(b),
+            Act::DeleteNotes => self.delete_notes(Some(self.cur)),
+            Act::DeleteAllNotes => self.delete_notes(None),
+            Act::UndoDelete => self.undo_delete(true),
+            Act::RedoDelete => self.undo_delete(false),
             Act::Reviewed => self.send_notes(Some(self.cur)),
             Act::NextChange => self.goto_change(true),
             Act::PrevChange => self.goto_change(false),
@@ -4572,11 +4586,47 @@ impl Pager {
         if empty.is_empty() {
             return;
         }
+        let mut gone = Vec::new();
         for &k in empty.iter().rev() {
-            self.notes.remove(k);
+            let words = self.last_words(k);
+            let note = self.notes.remove(k);
+            if let Some(text) = words {
+                gone.push((k, Note { text, ..note }));
+            }
         }
+        gone.reverse();
         self.undo.clear();
         self.apply_notes();
+        self.emptied(gone);
+    }
+
+    /// What note `k` said last before it was emptied, if anything.
+    fn last_words(&self, k: usize) -> Option<String> {
+        let said = |t: &String| !t.trim().is_empty();
+        Some(&self.notes[k].text)
+            .filter(|t| said(t))
+            .or_else(|| {
+                self.undo
+                    .get(&k)
+                    .and_then(|(back, _)| back.iter().rev().map(|(t, _)| t).find(|t| said(t)))
+            })
+            .cloned()
+    }
+
+    /// Annotations emptied and dropped, so u brings them back.
+    fn emptied(&mut self, gone: Vec<(usize, Note)>) {
+        if gone.is_empty() {
+            return;
+        }
+        let n = gone.len();
+        self.deleted.push(vec![(self.file_id(self.cur), gone)]);
+        self.restored.clear();
+        self.message = format!(
+            "annotation{} deleted; {} brings {} back",
+            if n == 1 { "" } else { "s" },
+            self.key_for(Act::UndoDelete),
+            if n == 1 { "it" } else { "them" }
+        );
     }
 
     /// The annotation under the cursor: on its band, or on its text.
@@ -4618,9 +4668,13 @@ impl Pager {
         };
         let text = e.buf.trim_end().to_string();
         if text.trim().is_empty() {
-            self.notes.remove(e.note);
+            let words = self.last_words(e.note);
+            let note = self.notes.remove(e.note);
             self.undo.clear();
             self.apply_notes();
+            if let Some(text) = words {
+                self.emptied(vec![(e.note, Note { text, ..note })]);
+            }
         } else {
             self.notes[e.note].text = text;
             // Back in normal mode on the band, on what was written last.
@@ -4634,6 +4688,125 @@ impl Pager {
                 if n == 1 { "it" } else { "them" }
             );
         }
+    }
+
+    /// File `i` as deletions remember it, which survives files closing.
+    fn file_id(&self, i: usize) -> (Option<PathBuf>, String) {
+        let e = &self.files[i];
+        (e.key.clone(), e.name.clone())
+    }
+
+    /// File `i`'s annotations, wherever they are kept.
+    fn notes_of(&mut self, i: usize) -> &mut Vec<Note> {
+        if i == self.cur {
+            &mut self.notes
+        } else {
+            &mut self.files[i].notes
+        }
+    }
+
+    /// Deletes the annotations of file `only`, or of every file; u brings
+    /// them back.
+    fn delete_notes(&mut self, only: Option<usize>) {
+        if self.edit.is_some() {
+            return;
+        }
+        let mut gone: Deleted = Vec::new();
+        for i in 0..self.files.len() {
+            if only.is_some_and(|o| o != i) || self.notes_of(i).is_empty() {
+                continue;
+            }
+            let notes = std::mem::take(self.notes_of(i));
+            gone.push((self.file_id(i), notes.into_iter().enumerate().collect()));
+        }
+        if gone.is_empty() {
+            self.message = match only {
+                Some(_) => "no annotations in this file to delete".into(),
+                None => "no annotations to delete".into(),
+            };
+            return;
+        }
+        let n: usize = gone.iter().map(|g| g.1.len()).sum();
+        let files = gone.len();
+        self.deleted.push(gone);
+        self.restored.clear();
+        self.undo.clear();
+        self.apply_notes();
+        self.message = format!(
+            "deleted {n} annotation{}{}; {} brings {} back",
+            if n == 1 { "" } else { "s" },
+            if only.is_none() && files > 1 {
+                format!(" from {files} files")
+            } else {
+                String::new()
+            },
+            self.key_for(Act::UndoDelete),
+            if n == 1 { "it" } else { "them" }
+        );
+    }
+
+    /// Brings back the annotations deleted last, or with `back` false,
+    /// deletes again those brought back last.
+    fn undo_delete(&mut self, back: bool) {
+        if self.edit.is_some() {
+            return;
+        }
+        let Some(batch) = (if back { &mut self.deleted } else { &mut self.restored }).pop() else {
+            self.message = if back {
+                "no deleted annotations to bring back".into()
+            } else {
+                "nothing to delete again".into()
+            };
+            return;
+        };
+        let mut done: Deleted = Vec::new();
+        let mut n = 0;
+        for (id, notes) in batch {
+            // A file closed since keeps its annotations gone.
+            let Some(i) = (0..self.files.len()).find(|&i| self.file_id(i) == id) else {
+                continue;
+            };
+            let list = self.notes_of(i);
+            let mut moved = Vec::new();
+            if back {
+                for (at, note) in notes {
+                    let at = at.min(list.len());
+                    list.insert(at, note.clone());
+                    moved.push((at, note));
+                }
+            } else {
+                for (at, note) in notes.into_iter().rev() {
+                    if list.get(at) == Some(&note) {
+                        list.remove(at);
+                        moved.push((at, note));
+                    }
+                }
+                moved.reverse();
+            }
+            n += moved.len();
+            done.push((id, moved));
+        }
+        if n == 0 {
+            self.message = "nothing to bring back: their files are closed".into();
+            return;
+        }
+        if back {
+            self.restored.push(done);
+        } else {
+            self.deleted.push(done);
+        }
+        self.undo.clear();
+        self.apply_notes();
+        let s = if n == 1 { "" } else { "s" };
+        self.message = if back {
+            format!(
+                "brought back {n} annotation{s}; {} deletes {} again",
+                self.key_for(Act::RedoDelete),
+                if n == 1 { "it" } else { "them" }
+            )
+        } else {
+            format!("deleted {n} annotation{s} again")
+        };
     }
 
     /// Comments in every open file.
@@ -4787,6 +4960,51 @@ impl Pager {
     /// Pastes the comments on every file, or on file `only`, into the
     /// panes that showed them. For `only`, with none, it says so: the
     /// review is done either way.
+    /// Copies every file's annotations to the clipboard, as they would be
+    /// pasted, for when there is no agent's pane to paste them into. They
+    /// stay, to send or copy again.
+    fn copy_notes(&mut self, b: &mut Vec<u8>) {
+        if self.edit.is_some() {
+            return;
+        }
+        let mut text = String::new();
+        let (mut n, mut files) = (0, 0);
+        for (i, e) in self.files.iter().enumerate() {
+            let (src, notes) = if i == self.cur {
+                (self.src.as_str(), self.notes.as_slice())
+            } else {
+                (e.src.as_str(), e.notes.as_slice())
+            };
+            if notes.is_empty() {
+                continue;
+            }
+            let label = e
+                .key
+                .as_ref()
+                .map_or(e.name.clone(), |p| p.display().to_string());
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&file_text(&label, src, notes));
+            n += notes.len();
+            files += 1;
+        }
+        if n == 0 {
+            self.message = format!(
+                "no annotations to copy: select text and press {}",
+                self.key_for(Act::Annotate)
+            );
+            return;
+        }
+        let data = base64::engine::general_purpose::STANDARD.encode(&text);
+        let _ = write!(b, "\x1b]52;c;{data}\x1b\\");
+        self.message = format!(
+            "copied {n} annotation{} from {files} file{} to the clipboard",
+            if n == 1 { "" } else { "s" },
+            if files == 1 { "" } else { "s" },
+        );
+    }
+
     fn send_notes(&mut self, only: Option<usize>) {
         if self.edit.is_some() {
             return;
@@ -4823,36 +5041,15 @@ impl Pager {
             return;
         }
         if files.iter().any(|f| f.3.is_none()) {
-            self.message =
-                "this pane was not opened by an agent, so there is nowhere to send annotations"
-                    .into();
+            self.message = format!(
+                "this pane was not opened by an agent, so there is nowhere to send annotations; {} copies them",
+                self.key_for(Act::CopyNotes)
+            );
             return;
         }
         let mut targets: Vec<(&str, String, Vec<usize>, usize)> = Vec::new();
         for (i, label, src, from, notes) in &files {
-            let f = source_frag(src, 100_000);
-            let starts = block_starts(src);
-            let block_of = |l: usize| {
-                let s = f.lines.get(l).map_or(0, |ln| ln.src);
-                starts.iter().rposition(|&st| st <= s).unwrap_or(0)
-            };
-            let mut found: Vec<_> = notes
-                .iter()
-                .map(|n| {
-                    let spot = notes::locate(&f, n, &block_of);
-                    let lines = spot
-                        .quote
-                        .map(|(a, e)| (f.lines[a.0].src + 1, f.lines[e.0].src + 1));
-                    (spot.after, n, lines)
-                })
-                .collect();
-            found.sort_by_key(|x| x.0);
-            let list: Vec<_> = found.iter().map(|(_, n, l)| (*n, *l)).collect();
-            let text = if list.is_empty() {
-                format!("Reviewed {label}: no annotations.\n")
-            } else {
-                notes::prompt(label, &list)
-            };
+            let text = file_text(label, src, notes);
             let to = from.expect("checked above");
             match targets.iter_mut().find(|t| t.0 == to) {
                 Some(t) => {
@@ -5943,6 +6140,34 @@ fn program_stamp(path: &std::path::Path) -> ProgramStamp {
 fn stamp(path: &std::path::Path) -> Option<(u64, SystemTime)> {
     let m = std::fs::metadata(path).ok()?;
     Some((m.len(), m.modified().ok()?))
+}
+
+/// What is pasted for one file's notes: each with the source lines it is
+/// about, in the order of the file, or that it was reviewed with none.
+fn file_text(label: &str, src: &str, notes: &[Note]) -> String {
+    let f = source_frag(src, 100_000);
+    let starts = block_starts(src);
+    let block_of = |l: usize| {
+        let s = f.lines.get(l).map_or(0, |ln| ln.src);
+        starts.iter().rposition(|&st| st <= s).unwrap_or(0)
+    };
+    let mut found: Vec<_> = notes
+        .iter()
+        .map(|n| {
+            let spot = notes::locate(&f, n, &block_of);
+            let lines = spot
+                .quote
+                .map(|(a, e)| (f.lines[a.0].src + 1, f.lines[e.0].src + 1));
+            (spot.after, n, lines)
+        })
+        .collect();
+    found.sort_by_key(|x| x.0);
+    let list: Vec<_> = found.iter().map(|(_, n, l)| (*n, *l)).collect();
+    if list.is_empty() {
+        format!("Reviewed {label}: no annotations.\n")
+    } else {
+        notes::prompt(label, &list)
+    }
 }
 
 #[cfg(test)]
@@ -7133,6 +7358,89 @@ mod tests {
         // ZQ and ctrl-c quit at once.
         assert!(!p.key(press("Z"), &mut b) && p.key(press("Q"), &mut b));
         assert!(p.key(press("Ctrl+c"), &mut b));
+    }
+
+    #[test]
+    fn annotations_copy_to_the_clipboard_as_they_would_be_pasted() {
+        let mut p = pager(0, vec![]);
+        p.src = "Ship the parser first.\n".into();
+        (p.rows, p.cols) = (20, 60);
+        let mut b = Vec::new();
+        p.relayout(&mut b);
+        p.key(press("Y"), &mut b);
+        assert!(
+            p.message.contains("no annotations to copy"),
+            "{}",
+            p.message
+        );
+        p.go((0, 9));
+        for k in ["a", "W", "h", "y", "?", "Esc"] {
+            p.key(press(k), &mut b);
+        }
+        // Not opened by an agent: sending says how to copy instead.
+        p.key(press("Ctrl+S"), &mut b);
+        assert!(p.message.contains("copies them"), "{}", p.message);
+        b.clear();
+        p.key(press("Y"), &mut b);
+        let out = String::from_utf8_lossy(&b);
+        let data = out
+            .split("\x1b]52;c;")
+            .nth(1)
+            .and_then(|r| r.split('\x1b').next())
+            .expect("an OSC 52 copy");
+        let text = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            text.starts_with("Annotations on ") && text.contains("Line 1:\n> parser\n\nWhy?"),
+            "{text}"
+        );
+        assert!(
+            p.message.contains("copied 1 annotation from 1 file"),
+            "{}",
+            p.message
+        );
+        assert_eq!(p.all_notes(), 1, "copied, still there to send");
+    }
+
+    #[test]
+    fn deleted_annotations_come_back_with_u() {
+        let mut p = pager(0, vec![]);
+        p.src = "Ship the parser first.\n".into();
+        (p.rows, p.cols) = (20, 60);
+        let mut b = Vec::new();
+        p.relayout(&mut b);
+        p.key(press("D"), &mut b);
+        assert!(p.message.contains("no annotations"), "{}", p.message);
+        p.go((0, 9));
+        for k in ["a", "W", "h", "y", "?", "Esc", "k"] {
+            p.key(press(k), &mut b);
+        }
+        assert_eq!(p.all_notes(), 1);
+        p.key(press("D"), &mut b);
+        assert_eq!(p.all_notes(), 0);
+        assert!(p.message.contains("deleted 1 annotation"), "{}", p.message);
+        p.key(press("u"), &mut b);
+        assert_eq!(p.notes[0].text, "Why?");
+        p.key(press("Ctrl+r"), &mut b);
+        assert_eq!(p.all_notes(), 0);
+        p.key(press("u"), &mut b);
+        p.key(press("Ctrl+D"), &mut b);
+        assert_eq!(p.all_notes(), 0);
+        p.key(press("u"), &mut b);
+        assert_eq!(p.all_notes(), 1);
+        // Emptied on its band, and left: dropped, and u brings it back.
+        p.go_band(0, 0);
+        for k in ["d", "d", "k"] {
+            p.key(press(k), &mut b);
+        }
+        assert_eq!(p.all_notes(), 0);
+        assert!(p.message.contains("brings it back"), "{}", p.message);
+        p.key(press("u"), &mut b);
+        assert_eq!(p.notes[0].text, "Why?");
     }
 
     #[test]
