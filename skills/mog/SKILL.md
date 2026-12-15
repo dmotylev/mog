@@ -20,7 +20,9 @@ mog --pane path/to/doc.md        # opens a pane on the right, prints its block I
 - If it fails, the error says what to do instead. "Cannot reach the Rex
   server" means a sandbox blocks it: rerun the same command with escalated
   permissions. Outside Rex, give the user `mog path/to/doc.md` to run in
-  their own terminal.
+  their own terminal. "Several Rex sessions are open" means mog cannot tell
+  which pane you run in: rerun with `--session NAME`, the session the user
+  is working with you in, from the list the error gives.
 - Each time the user asks to see a file, run mog again, even if you opened it
   before: they may have closed the pane, and you cannot tell.
 - Showing another file adds it to the mog pane already open, instead of a
